@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, it } from "node:test";
+import { createLogger, loadConfig } from "../src/config.js";
+import { FakeDriver } from "../src/fake-driver.js";
+import { JobManager } from "../src/jobs.js";
+import { AppConfig, JobMeta, McpToolError, SendInput } from "../src/types.js";
+
+function makeBaseInput(overrides: Partial<SendInput> = {}): SendInput {
+  return {
+    prompt: "Plan the architecture",
+    intent: "plan",
+    mode: "chat",
+    upload_strategy: "auto",
+    truncate_large_files: false,
+    raw_prompt: false,
+    language: "zh",
+    reuse_current: false,
+    force: false,
+    include_thinking: false,
+    ...overrides,
+  };
+}
+
+describe("JobManager", () => {
+  let homeDir: string;
+  let config: AppConfig;
+
+  beforeEach(() => {
+    homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-mcp-jobs-test-"));
+    const loaded = loadConfig({ GEMINI_MCP_HOME: homeDir });
+    config = {
+      ...loaded,
+      limits: {
+        ...loaded.limits,
+        minIntervalSeconds: 0,
+        maxJobsPerHour: 0,
+        maxQueueSize: 2,
+        defaultWaitSeconds: 5,
+      },
+    };
+  });
+
+  afterEach(() => {
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  it("returns pending on short wait_seconds, persists artifacts, and completes via getResult", async () => {
+    const driver = new FakeDriver(config, {
+      behavior: "slow",
+      delayMs: 120,
+      replyMarkdown: "## 结论\n\nAll good.",
+    });
+    const manager = new JobManager(config, driver, createLogger(homeDir));
+
+    const first = await manager.submit(makeBaseInput({ wait_seconds: 0 }));
+    assert.ok(first.status === "queued" || first.status === "pending");
+    assert.ok(fs.existsSync(path.join(first.artifact_dir, "prompt.md")));
+    assert.ok(fs.existsSync(path.join(first.artifact_dir, "manifest.json")));
+    assert.ok(fs.existsSync(path.join(first.artifact_dir, "meta.json")));
+
+    const completed = await manager.getResult(first.job_id, 5);
+    assert.equal(completed.status, "done");
+    assert.equal(completed.response_markdown, "## 结论\n\nAll good.");
+    assert.ok(fs.existsSync(path.join(first.artifact_dir, "response.md")));
+
+    // Fresh JobManager instance reads result cleanly from disk.
+    const reloadedManager = new JobManager(config, driver, createLogger(homeDir));
+    const fromDisk = await reloadedManager.getResult(first.job_id, 0);
+    assert.equal(fromDisk.status, "done");
+    assert.equal(fromDisk.response_markdown, "## 结论\n\nAll good.");
+  });
+
+  it("recovers an interrupted running job from disk using conversation_url", async () => {
+    const driver = new FakeDriver(config);
+    const jobId = "20261210-010203-abcdef";
+    const jobDir = path.join(homeDir, "runs", jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+    const convUrl = "https://gemini.google.com/app/recovered123";
+    driver.seedConversation(convUrl, "## 结论\n\nRecovered reply!");
+
+    const meta: JobMeta = {
+      job_id: jobId,
+      status: "running",
+      artifact_dir: jobDir,
+      conversation_url: convUrl,
+      intent: "plan",
+      mode_requested: "chat",
+      upload_summary: {
+        strategy_used: "none",
+        attached_paths: [],
+        source_file_count: 0,
+        total_bytes: 0,
+        deduplicated_count: 0,
+      },
+      files: [],
+      skipped_files: [],
+      warnings: [],
+      include_thinking: false,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      timing: { queued_ms: 0, run_ms: 1000 },
+    };
+    fs.writeFileSync(path.join(jobDir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+
+    const manager = new JobManager(config, driver, createLogger(homeDir));
+    const res = await manager.getResult(jobId, 0);
+    assert.equal(res.status, "done");
+    assert.equal(res.response_markdown, "## 结论\n\nRecovered reply!");
+  });
+
+  it("cancels an active slow job while preserving partial text, and enforces maxQueueSize", async () => {
+    const driver = new FakeDriver(config, {
+      behavior: "slow",
+      delayMs: 800,
+      partialMarkdown: "## 结论\n\nPartial output saved.",
+    });
+    const manager = new JobManager(config, driver, createLogger(homeDir));
+
+    const j1 = await manager.submit(makeBaseInput({ wait_seconds: 0 }));
+    const j2 = await manager.submit(makeBaseInput({ wait_seconds: 0 }));
+
+    await assert.rejects(
+      () => manager.submit(makeBaseInput({ wait_seconds: 0 })),
+      (err: unknown) => err instanceof McpToolError && err.code === "QUEUE_FULL"
+    );
+
+    const canceledQueued = await manager.cancel(j2.job_id);
+    assert.equal(canceledQueued.status, "canceled");
+
+    const canceledActive = await manager.cancel(j1.job_id);
+    assert.equal(canceledActive.status, "canceled");
+    assert.equal(canceledActive.response_markdown, "## 结论\n\nPartial output saved.");
+  });
+
+  it("enforces local minIntervalSeconds pacing", async () => {
+    const pacedConfig: AppConfig = {
+      ...config,
+      limits: {
+        ...config.limits,
+        minIntervalSeconds: 30,
+      },
+    };
+    const driver = new FakeDriver(pacedConfig, { behavior: "fast", delayMs: 5 });
+    const manager = new JobManager(pacedConfig, driver, createLogger(homeDir));
+
+    const first = await manager.submit(makeBaseInput({ wait_seconds: 5 }));
+    assert.equal(first.status, "done");
+
+    await assert.rejects(
+      () => manager.submit(makeBaseInput({ wait_seconds: 5 })),
+      (err: unknown) => err instanceof McpToolError && err.code === "RATE_LIMITED_LOCAL"
+    );
+  });
+});

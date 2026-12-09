@@ -1,0 +1,218 @@
+{
+  "cdpUrl": "http://127.0.0.1:9222",
+  "baseUrl": "https://gemini.google.com/app",
+  "allowTaskMode": true,
+  "limits": {
+    "maxQueueSize": 3,
+    "maxNativeFiles": 10,
+    "maxTotalFiles": 40,
+    "maxSingleTextFileBytes": 409600,
+    "maxTotalBytes": 1572864,
+    "maxBundleBytes": 1572864,
+    "defaultWaitSeconds": 60,
+    "responseTimeoutSeconds": 300,
+    "stableSeconds": 2.5,
+    "sendConfirmSeconds": 10,
+    "minIntervalSeconds": 5,
+    "maxJobsPerHour": 30
+  },
+  "upload": {
+    "nativeMediaExtensions": [
+      ".png",
+      ".jpg",
+      ".jpeg",
+      ".webp",
+      ".gif",
+      ".pdf"
+    ],
+    "nativeFriendlyTextExtensions": [
+      ".txt",
+      ".md",
+      ".csv",
+      ".json",
+      ".html",
+      ".css",
+      ".js",
+      ".py",
+      ".ts",
+      ".xml",
+      ".yaml",
+      ".yml",
+      ".sql"
+    ],
+    "skipDirectories": [
+      "node_modules",
+      ".git",
+      ".hg",
+      ".svn",
+      "dist",
+      "build",
+      ".next",
+      ".nuxt",
+      "out",
+      "target",
+      "__pycache__",
+      ".venv",
+      "venv",
+      ".pytest_cache",
+      ".mypy_cache",
+      "coverage",
+      ".chrome-profile"
+    ],
+    "extraSensitivePatterns": []
+  },
+  "selectors": {
+    "authUrlPatterns": [
+      "accounts.google.com",
+      "/ServiceLogin",
+      "/signin"
+    ],
+    "loginButtonTexts": [
+      "登录",
+      "Sign in",
+      "Log in"
+    ],
+    "captchaIndicators": [
+      "iframe[src*='recaptcha']",
+      "iframe[src*='hcaptcha']",
+      "iframe[src*='turnstile']"
+    ],
+    "captchaTextPatterns": [
+      "进行人机身份验证",
+      "人机验证",
+      "verify you are human",
+      "unusual traffic",
+      "异常流量",
+      "not a robot"
+    ],
+    "errorBannerPatterns": [
+      "出错了",
+      "出了点问题",
+      "无法生成",
+      "Something went wrong",
+      "couldn't generate",
+      "There was an error"
+    ],
+    "rateLimitBannerPatterns": [
+      "已达到上限",
+      "请求过于频繁",
+      "usage limit",
+      "rate limit",
+      "too many requests",
+      "try again later"
+    ],
+    "composer": [
+      "rich-textarea div.ql-editor[contenteditable='true']",
+      "rich-textarea div[contenteditable='true']",
+      "div[role='textbox'][contenteditable='true']"
+    ],
+    "sendButton": [
+      "button[aria-label*='发送']",
+      "button[aria-label*='Send message']",
+      "button[aria-label*='Send']",
+      "button.send-button"
+    ],
+    "stopButton": [
+      "button[aria-label*='停止']",
+      "button[aria-label*='Stop response']",
+      "button[aria-label*='Stop generating']",
+      "button[aria-label*='Stop']"
+    ],
+    "newChatButton": [
+      "a[aria-label*='发起新对话']",
+      "button[aria-label*='发起新对话']",
+      "a[aria-label*='新对话']",
+      "button[aria-label*='新对话']",
+      "a[aria-label*='New chat']",
+      "button[aria-label*='New chat']"
+    ],
+    "toolsButton": [
+      "button[aria-label*='上传和工具']",
+      "button[aria-label*='工具']",
+      "button[aria-label*='Tools']",
+      "button:has-text('工具')",
+      "button:has-text('Tools')"
+    ],
+    "chatModeLabels": [
+      "对话",
+      "Chat"
+    ],
+    "taskModeLabels": [
+      "任务",
+      "任务模式",
+      "Agent",
+      "Gemini Agent",
+      "Task",
+      "Tasks"
+    ],
+    "chatForbiddenActiveLabels": [
+      "任务",
+      "任务模式",
+      "Agent",
+      "Gemini Agent",
+      "Task",
+      "Tasks",
+      "Deep Research",
+      "深度研究"
+    ],
+    "activeChipSelectors": [
+      "button[aria-pressed='true']",
+      "[role='menuitemcheckbox'][aria-checked='true']",
+      ".toolbox-drawer-item-deselect-button",
+      "button.toolbox-drawer-item-deselect-button",
+      "mat-chip-row",
+      "button[aria-label*='取消选择']",
+      "button[aria-label*='Deselect']"
+    ],
+    "modelPickerButton": [
+      "button[data-test-id='bard-mode-menu-button']",
+      "bard-mode-switcher button",
+      "button[aria-label*='模型']",
+      "button[aria-label*='model']"
+    ],
+    "uploadTrigger": [
+      "button[aria-label*='上传和工具']",
+      "button[aria-label*='添加文件']",
+      "button[aria-label*='上传']",
+      "button[aria-label*='Add files']",
+      "button[aria-label*='Upload']",
+      "uploader button",
+      "button.upload-card-button"
+    ],
+    "uploadMenuItemLabels": [
+      "上传文件",
+      "Upload files",
+      "Upload file",
+      "Add files"
+    ],
+    "fileInput": [
+      "input[type='file']"
+    ],
+    "attachmentChip": [
+      "uploader-file-preview-container",
+      "[data-test-id*='file-preview']",
+      ".file-preview-chip",
+      "uploader-file-preview",
+      ".attachment-preview"
+    ],
+    "responseContainer": [
+      "model-response message-content",
+      "message-content.model-response-text",
+      "model-response .markdown",
+      "model-response"
+    ],
+    "thinkingSelectors": [
+      "model-thoughts",
+      "[data-test-id*='thought']",
+      ".thoughts-container",
+      ".thought-process",
+      "mat-expansion-panel.thoughts-wrapper"
+    ],
+    "streamingIndicators": [
+      ".avatar_spinner_animation",
+      "[aria-busy='true']",
+      "mat-progress-bar",
+      "bard-avatar[is-thinking='true']"
+    ]
+  }
+}

@@ -1,0 +1,121 @@
+import { Intent, McpToolError, Mode, SelectorsConfig } from "./types.js";
+
+export const LOCKED_CHAT_INTENTS = new Set<Intent>(["plan", "architecture", "review"]);
+
+export function validateRequestedMode(params: {
+  intent: Intent;
+  mode?: Mode;
+  taskReason?: string;
+  allowTaskMode: boolean;
+}): Mode {
+  const mode: Mode = params.mode ?? "chat";
+
+  if (mode === "task") {
+    if (!params.allowTaskMode) {
+      throw new McpToolError(
+        "TASK_MODE_DISABLED",
+        "Task mode is globally disabled by configuration (allowTaskMode=false).",
+        {
+          hint: 'Use mode="chat" or enable allowTaskMode in config/default.json.',
+        }
+      );
+    }
+
+    if (LOCKED_CHAT_INTENTS.has(params.intent)) {
+      throw new McpToolError(
+        "MODE_GUARD_BLOCKED",
+        `Intent "${params.intent}" is hard-locked to mode="chat" to avoid autonomous sub-agent drift during planning/architecture/review.`,
+        {
+          hint: 'Keep mode="chat" for plan, architecture, and review. Only intent="light_edit" or "qa" may request mode="task".',
+        }
+      );
+    }
+
+    const reason = params.taskReason?.trim() ?? "";
+    if (reason.length < 6) {
+      throw new McpToolError(
+        "MODE_GUARD_BLOCKED",
+        'Switching to mode="task" requires a concrete task_reason (>= 6 characters) explaining the lightweight file/task edit.',
+        {
+          hint: 'Provide task_reason or use mode="chat".',
+        }
+      );
+    }
+  }
+
+  return mode;
+}
+
+function normalizeText(value: string): string {
+  return value.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isPureAscii(value: string): boolean {
+  return /^[\x20-\x7e]+$/.test(value);
+}
+
+export function matchesAnyLabel(observedText: string, labels: string[]): boolean {
+  const normObserved = normalizeText(observedText);
+  if (!normObserved) return false;
+
+  for (const rawLabel of labels) {
+    const normLabel = normalizeText(rawLabel);
+    if (!normLabel) continue;
+    if (normObserved === normLabel) return true;
+
+    if (isPureAscii(normLabel)) {
+      const pattern = new RegExp(`(^|[^a-z0-9])${escapeRegExp(normLabel)}([^a-z0-9]|$)`, "i");
+      if (pattern.test(normObserved)) {
+        return true;
+      }
+    } else if (normObserved.includes(normLabel)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+export function verifyObservedMode(
+  requested: Mode,
+  observedActiveLabels: string[] | null,
+  selectors: Pick<SelectorsConfig, "chatForbiddenActiveLabels" | "taskModeLabels">
+): { ok: true; mode: Mode } | { ok: false; reason: string } {
+  if (observedActiveLabels === null) {
+    return {
+      ok: false,
+      reason: "Could not read active mode chips from the Gemini composer DOM.",
+    };
+  }
+
+  if (requested === "chat") {
+    const forbiddenHits = observedActiveLabels.filter(
+      (label) =>
+        matchesAnyLabel(label, selectors.chatForbiddenActiveLabels) ||
+        matchesAnyLabel(label, selectors.taskModeLabels)
+    );
+    if (forbiddenHits.length > 0) {
+      return {
+        ok: false,
+        reason: `Expected chat mode, but forbidden task/agent chips remain active: ${forbiddenHits.join(", ")}`,
+      };
+    }
+    return { ok: true, mode: "chat" };
+  }
+
+  const taskHits = observedActiveLabels.filter((label) =>
+    matchesAnyLabel(label, selectors.taskModeLabels)
+  );
+  if (taskHits.length === 0) {
+    return {
+      ok: false,
+      reason: `Expected task mode chip to be active, but observed chips were: [${observedActiveLabels.join(", ")}]`,
+    };
+  }
+
+  return { ok: true, mode: "task" };
+}

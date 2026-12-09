@@ -1,0 +1,274 @@
+import path from "node:path";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { BrowserDriver } from "./driver.js";
+import { JobManager } from "./jobs.js";
+import { ensureChromeRunning, openDailyBrowserWindow } from "./launcher.js";
+import { AppConfig, Logger, toJobError } from "./types.js";
+
+function jsonResult(payload: unknown, isError = false) {
+  return {
+    ...(isError ? { isError: true } : {}),
+    content: [
+      {
+        type: "text" as const,
+        text: JSON.stringify(payload, null, 2),
+      },
+    ],
+  };
+}
+
+function makeProbeDir(homeDir: string): string {
+  const now = new Date();
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}-${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
+  return path.join(homeDir, "probe", stamp);
+}
+
+export function registerTools(
+  server: McpServer,
+  deps: {
+    config: AppConfig;
+    driver: BrowserDriver;
+    jobs: JobManager;
+    logger: Logger;
+  }
+): void {
+  server.registerTool(
+    "gemini_status",
+    {
+      description:
+        "Check CDP browser connectivity, Gemini Web login readiness, active mode (chat vs task), active model label, and job queue state.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const status = await deps.driver.getStatus();
+        const queueState = deps.jobs.getQueueState();
+        return jsonResult({
+          ...status,
+          ...queueState,
+        });
+      } catch (err) {
+        return jsonResult({ ok: false, error: toJobError(err) }, true);
+      }
+    }
+  );
+
+  server.registerTool(
+    "gemini_open",
+    {
+      description:
+        "Launch or attach to the persistent visible Chrome window for Gemini Web (default http://127.0.0.1:9222 uses a dedicated persistent profile that preserves Google sign-in without repeated prompts; channel mode 'chrome'/'msedge' attaches to your daily browser). Never bypasses login or CAPTCHA.",
+      inputSchema: {
+        start_if_needed: z
+          .boolean()
+          .optional()
+          .default(true)
+          .describe("Launch Chrome with the persistent profile (or open a Gemini window in daily channel mode) if needed."),
+        wait_seconds: z
+          .number()
+          .min(1)
+          .max(120)
+          .optional()
+          .default(30)
+          .describe("Max seconds to wait for CDP readiness after launching."),
+        browser: z
+          .enum(["chrome", "edge"])
+          .optional()
+          .default("chrome")
+          .describe("Browser executable/channel to use."),
+      },
+    },
+    async (args) => {
+      try {
+        const launch = await ensureChromeRunning(deps.config, {
+          startIfNeeded: args.start_if_needed,
+          waitSeconds: args.wait_seconds,
+          browser: args.browser,
+        });
+        let status = await deps.driver.getStatus();
+        if (launch.mode === "channel" && !status.gemini_tab_found && args.start_if_needed) {
+          openDailyBrowserWindow(args.browser, deps.config.baseUrl);
+          const deadline = Date.now() + 8000;
+          while (Date.now() < deadline && !status.gemini_tab_found) {
+            await new Promise((resolve) => setTimeout(resolve, 500));
+            status = await deps.driver.getStatus();
+          }
+        }
+        return jsonResult({
+          ...status,
+          already_running: launch.alreadyRunning,
+          connection_mode: launch.mode,
+        });
+      } catch (err) {
+        return jsonResult({ ok: false, error: toJobError(err) }, true);
+      }
+    }
+  );
+
+  server.registerTool(
+    "gemini_send",
+    {
+      description:
+        "Send structured requirements and batch files/directories from Antigravity to Gemini Web. Defaults strictly to mode='chat' for planning, architecture, and code review (hard-blocked from task mode to avoid sub-agent drift). Only intent='light_edit' or 'qa' may request mode='task' with an explicit task_reason. Returns JobResult; if status is 'pending' or 'queued', poll with gemini_result(job_id).",
+      inputSchema: {
+        prompt: z.string().min(1).describe("Structured prompt / requirements / review question."),
+        intent: z
+          .enum(["plan", "architecture", "review", "qa", "light_edit"])
+          .optional()
+          .default("plan")
+          .describe("Task intent. plan/architecture/review are hard-locked to mode='chat'."),
+        mode: z
+          .enum(["chat", "task"])
+          .optional()
+          .default("chat")
+          .describe("Gemini Web mode. Defaults to 'chat'. Use 'task' only for lightweight edits."),
+        task_reason: z
+          .string()
+          .optional()
+          .describe("Required concrete reason (>= 6 chars) when mode='task' is requested."),
+        diff: z
+          .string()
+          .optional()
+          .describe("Optional git diff or patch text to embed when intent='review'."),
+        files: z
+          .array(z.string())
+          .optional()
+          .describe("Explicit file paths to include (sensitive files trigger SENSITIVE_FILE_BLOCKED)."),
+        directories: z
+          .array(z.string())
+          .optional()
+          .describe("Directories to scan recursively (noise and sensitive files skipped automatically)."),
+        base_dir: z
+          .string()
+          .optional()
+          .describe("Workspace root used for relative paths and tree display."),
+        upload_strategy: z
+          .enum(["auto", "attach", "bundle"])
+          .optional()
+          .default("auto")
+          .describe("auto: native if <=10 friendly files, else Markdown context bundle + native media."),
+        include_line_numbers: z
+          .boolean()
+          .optional()
+          .describe("Add line numbers inside bundled Markdown files (defaults to true for review)."),
+        truncate_large_files: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Allow truncating oversized text files instead of failing with FILES_TOO_LARGE."),
+        raw_prompt: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Send prompt without adding structured plan/review envelope headings."),
+        language: z
+          .enum(["zh", "en", "auto"])
+          .optional()
+          .default("zh")
+          .describe("Language for structured envelope sections."),
+        conversation_url: z
+          .string()
+          .optional()
+          .describe("Resume an existing https://gemini.google.com/... conversation thread."),
+        reuse_current: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Reuse the active Gemini tab when conversation_url is omitted instead of starting a new chat."),
+        force: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Allow clearing existing unsent composer draft text."),
+        model: z
+          .string()
+          .optional()
+          .describe("Optional model label to switch to; omit to keep Gemini Web's current selection."),
+        include_thinking: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Include collapsible thinking/reasoning sections in extracted Markdown."),
+        wait_seconds: z
+          .number()
+          .min(0)
+          .max(300)
+          .optional()
+          .describe("Max seconds to wait synchronously before returning 'pending' (default 60; 0 returns immediately)."),
+      },
+    },
+    async (args) => {
+      try {
+        const result = await deps.jobs.submit(args);
+        return jsonResult(result, result.status === "failed");
+      } catch (err) {
+        return jsonResult({ ok: false, error: toJobError(err) }, true);
+      }
+    }
+  );
+
+  server.registerTool(
+    "gemini_result",
+    {
+      description:
+        "Fetch the result of a gemini_send job by job_id (supports waiting for completion and disk/URL recovery across server restarts).",
+      inputSchema: {
+        job_id: z.string().min(1).describe("Job ID returned by gemini_send."),
+        wait_seconds: z
+          .number()
+          .min(0)
+          .max(300)
+          .optional()
+          .default(0)
+          .describe("Optional seconds to wait if job is still pending/queued."),
+      },
+    },
+    async (args) => {
+      try {
+        const result = await deps.jobs.getResult(args.job_id, args.wait_seconds);
+        return jsonResult(result, result.status === "failed");
+      } catch (err) {
+        return jsonResult({ ok: false, error: toJobError(err) }, true);
+      }
+    }
+  );
+
+  server.registerTool(
+    "gemini_cancel",
+    {
+      description:
+        "Cancel a queued or running gemini_send job, clicking Stop in Gemini Web and preserving any partial output.",
+      inputSchema: {
+        job_id: z.string().min(1).describe("Job ID to cancel."),
+      },
+    },
+    async (args) => {
+      try {
+        const result = await deps.jobs.cancel(args.job_id);
+        return jsonResult(result);
+      } catch (err) {
+        return jsonResult({ ok: false, error: toJobError(err) }, true);
+      }
+    }
+  );
+
+  server.registerTool(
+    "gemini_inspect_ui",
+    {
+      description:
+        "Read-only DOM diagnostic exporting visible Gemini Web composer buttons, active chips, selector hit counts, and a screenshot for selector calibration.",
+      inputSchema: {},
+    },
+    async () => {
+      try {
+        const probeDir = makeProbeDir(deps.config.homeDir);
+        const report = await deps.driver.inspectUi(probeDir);
+        return jsonResult(report);
+      } catch (err) {
+        return jsonResult({ ok: false, error: toJobError(err) }, true);
+      }
+    }
+  );
+}

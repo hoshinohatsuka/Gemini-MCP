@@ -1,0 +1,42 @@
+import { InspectReport, JobError, Mode, StatusReport } from "./types.js";
+
+export interface ExecuteSendRequest {
+  jobId: string;
+  artifactDir: string;
+  finalPrompt: string;
+  mode: Mode;
+  attachedPaths: string[];
+  conversationUrl?: string;
+  reuseCurrent: boolean;
+  force: boolean;
+  model?: string;
+  includeThinking: boolean;
+}
+
+export interface ExecuteSendHooks {
+  isCanceled: () => boolean;
+  onConversationUrl: (url: string) => void;
+}
+
+export interface ExecuteSendOutcome {
+  status: "done" | "canceled" | "incomplete";
+  responseMarkdown?: string;
+  conversationUrl?: string;
+  modeVerified: Mode;
+  modelLabel?: string;
+  warnings: string[];
+}
+
+export interface ReadConversationResult {
+  done: boolean;
+  markdown?: string;
+  error?: JobError;
+}
+
+export interface BrowserDriver {
+  getStatus(): Promise<StatusReport>;
+  inspectUi(probeDir: string): Promise<InspectReport>;
+  executeSend(req: ExecuteSendRequest, hooks: ExecuteSendHooks): Promise<ExecuteSendOutcome>;
+  readConversation(conversationUrl: string, includeThinking: boolean): Promise<ReadConversationResult>;
+  close?(): Promise<void>;
+}

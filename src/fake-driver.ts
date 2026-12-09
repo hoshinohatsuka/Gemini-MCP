@@ -1,0 +1,156 @@
+import fs from "node:fs";
+import path from "node:path";
+import { BrowserDriver, ExecuteSendHooks, ExecuteSendOutcome, ExecuteSendRequest, ReadConversationResult } from "./driver.js";
+import { verifyObservedMode } from "./mode-guard.js";
+import { AppConfig, InspectReport, McpToolError, StatusReport } from "./types.js";
+
+export interface FakeScenarioConfig {
+  behavior?: "fast" | "slow" | "fail_mode" | "error" | "login_required";
+  delayMs?: number;
+  replyMarkdown?: string;
+  partialMarkdown?: string;
+  conversationUrl?: string;
+  modelLabel?: string;
+}
+
+export class FakeDriver implements BrowserDriver {
+  private readonly config: AppConfig;
+  private readonly scenario: FakeScenarioConfig;
+  private readonly conversations = new Map<string, string>();
+
+  constructor(config: AppConfig, scenario: FakeScenarioConfig = {}) {
+    this.config = config;
+    this.scenario = scenario;
+  }
+
+  static fromEnv(config: AppConfig): FakeDriver {
+    const raw = process.env.GEMINI_FAKE_SCENARIO?.trim();
+    let parsed: FakeScenarioConfig = {};
+    if (raw) {
+      parsed = JSON.parse(raw) as FakeScenarioConfig;
+    }
+    return new FakeDriver(config, parsed);
+  }
+
+  seedConversation(url: string, markdown: string): void {
+    this.conversations.set(url, markdown);
+  }
+
+  async getStatus(): Promise<StatusReport> {
+    const loginRequired = this.scenario.behavior === "login_required";
+    return {
+      ok: !loginRequired,
+      cdp_url: this.config.cdpUrl,
+      cdp_reachable: true,
+      browser: "FakeChrome/130.0",
+      gemini_tab_found: true,
+      window_or_page_ready: !loginRequired,
+      logged_in: !loginRequired,
+      ...(loginRequired ? { needs_user_action: "login_required" as const } : {}),
+      url: this.scenario.conversationUrl ?? this.config.baseUrl,
+      observed_mode: "chat",
+      observed_active_chips: [],
+      model_label: this.scenario.modelLabel ?? "2.5 Pro",
+      allow_task_mode: this.config.allowTaskMode,
+      config_source: this.config.configSource,
+      home_dir: this.config.homeDir,
+    };
+  }
+
+  async inspectUi(probeDir: string): Promise<InspectReport> {
+    fs.mkdirSync(probeDir, { recursive: true });
+    const dumpPath = path.join(probeDir, "ui-dump.json");
+    const report: InspectReport = {
+      ok: true,
+      probe_dir: probeDir,
+      url: this.config.baseUrl,
+      title: "Google Gemini (Fake)",
+      logged_in: true,
+      observed_active_chips: [],
+      model_label: this.scenario.modelLabel ?? "2.5 Pro",
+      selector_hits: {
+        composer: { "rich-textarea div.ql-editor[contenteditable='true']": 1 },
+        sendButton: { "button[aria-label*='发送']": 1 },
+      },
+      visible_buttons: [
+        {
+          text: "工具",
+          ariaLabel: "工具",
+          ariaPressed: "",
+          ariaChecked: "",
+          dataTestId: "toolbox-drawer-button",
+          tag: "BUTTON",
+        },
+      ],
+      dump_path: dumpPath,
+    };
+    fs.writeFileSync(dumpPath, JSON.stringify(report, null, 2), "utf8");
+    return report;
+  }
+
+  async executeSend(req: ExecuteSendRequest, hooks: ExecuteSendHooks): Promise<ExecuteSendOutcome> {
+    const behavior = this.scenario.behavior ?? "fast";
+    if (behavior === "login_required") {
+      throw new McpToolError("LOGIN_REQUIRED", "Fake login required.");
+    }
+
+    const url = req.conversationUrl ?? this.scenario.conversationUrl ?? `https://gemini.google.com/app/${req.jobId}`;
+    hooks.onConversationUrl(url);
+
+    if (behavior === "fail_mode") {
+      const check = verifyObservedMode(req.mode, ["任务模式"], this.config.selectors);
+      throw new McpToolError(
+        "MODE_VERIFICATION_FAILED",
+        check.ok ? "Unexpected mode match" : check.reason
+      );
+    }
+
+    if (behavior === "error") {
+      throw new McpToolError("GENERATION_ERROR", "Fake Gemini generation error banner detected.");
+    }
+
+    const totalDelay = this.scenario.delayMs ?? (behavior === "slow" ? 400 : 10);
+    const stepMs = 20;
+    let elapsed = 0;
+    while (elapsed < totalDelay) {
+      if (hooks.isCanceled()) {
+        const partial =
+          this.scenario.partialMarkdown ??
+          `## 结论\n\n[Partial response before cancel for ${req.jobId}]`;
+        this.conversations.set(url, partial);
+        return {
+          status: "canceled",
+          responseMarkdown: partial,
+          conversationUrl: url,
+          modeVerified: req.mode,
+          modelLabel: req.model ?? this.scenario.modelLabel ?? "2.5 Pro",
+          warnings: ["Canceled during generation; partial output captured."],
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, Math.min(stepMs, totalDelay - elapsed)));
+      elapsed += stepMs;
+    }
+
+    const md =
+      this.scenario.replyMarkdown ??
+      `## 结论\n\nFake reply for job \`${req.jobId}\` (mode=${req.mode}, attachments=${req.attachedPaths.length}).`;
+    this.conversations.set(url, md);
+
+    return {
+      status: "done",
+      responseMarkdown: md,
+      conversationUrl: url,
+      modeVerified: req.mode,
+      modelLabel: req.model ?? this.scenario.modelLabel ?? "2.5 Pro",
+      warnings: [],
+    };
+  }
+
+  async readConversation(conversationUrl: string): Promise<ReadConversationResult> {
+    const existing = this.conversations.get(conversationUrl);
+    if (existing) {
+      return { done: true, markdown: existing };
+    }
+    return { done: false };
+  }
+}
