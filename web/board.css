@@ -1,0 +1,192 @@
+:root {
+  color-scheme: light dark;
+  --gmcp-bg: var(--vscode-sideBar-background, var(--vscode-editor-background, #16181d));
+  --gmcp-surface: var(--vscode-editorWidget-background, #1f232b);
+  --gmcp-border: var(--vscode-panel-border, rgba(128, 128, 128, 0.25));
+  --gmcp-fg: var(--vscode-foreground, #e6e9ef);
+  --gmcp-muted: var(--vscode-descriptionForeground, #9ca3af);
+  --gmcp-accent: var(--vscode-button-background, #3b82f6);
+  --gmcp-accent-fg: var(--vscode-button-foreground, #ffffff);
+  --gmcp-warn: #f59e0b;
+  --gmcp-err: #ef4444;
+  --gmcp-ok: #10b981;
+}
+
+:root[data-gemini-theme="light"] {
+  --gmcp-bg: var(--vscode-sideBar-background, #f8fafc);
+  --gmcp-surface: var(--vscode-editorWidget-background, #ffffff);
+  --gmcp-fg: var(--vscode-foreground, #0f172a);
+  --gmcp-muted: var(--vscode-descriptionForeground, #475569);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  font-family: var(--vscode-font-family, system-ui, -apple-system, sans-serif);
+  font-size: 13px;
+  line-height: 1.45;
+  background: var(--gmcp-bg);
+  color: var(--gmcp-fg);
+}
+
+#gemini-board-root {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  padding: 12px;
+  gap: 10px;
+}
+
+.board-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.board-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.board-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.stat-chip {
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--gmcp-border);
+  background: var(--gmcp-surface);
+  font-size: 11px;
+  color: var(--gmcp-muted);
+}
+
+.job-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.job-card {
+  border: 1px solid var(--gmcp-border);
+  border-radius: 8px;
+  background: var(--gmcp-surface);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.job-card.selected {
+  border-color: var(--gmcp-accent);
+}
+
+.job-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.job-id {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.status-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+}
+
+.status-done { background: rgba(16, 185, 129, 0.16); color: var(--gmcp-ok); }
+.status-attention { background: rgba(245, 158, 11, 0.18); color: var(--gmcp-warn); }
+.status-failed { background: rgba(239, 68, 68, 0.16); color: var(--gmcp-err); }
+.status-queued, .status-pending, .status-running {
+  background: rgba(59, 130, 246, 0.18);
+  color: var(--gmcp-accent);
+}
+.status-canceled, .status-incomplete {
+  background: rgba(148, 163, 184, 0.18);
+  color: var(--gmcp-muted);
+}
+
+.job-meta {
+  font-size: 11.5px;
+  color: var(--gmcp-muted);
+}
+
+.job-actions {
+  display: flex;
+  gap: 6px;
+}
+
+button.btn {
+  border: 1px solid var(--gmcp-border);
+  background: transparent;
+  color: var(--gmcp-fg);
+  border-radius: 6px;
+  padding: 3px 9px;
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+button.btn:hover {
+  border-color: var(--gmcp-accent);
+}
+
+button.btn.primary {
+  background: var(--gmcp-accent);
+  color: var(--gmcp-accent-fg);
+  border-color: var(--gmcp-accent);
+}
+
+button.btn.danger {
+  color: var(--gmcp-err);
+}
+
+.detail-panel {
+  border: 1px solid var(--gmcp-border);
+  border-radius: 8px;
+  background: var(--gmcp-surface);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.attention-banner {
+  border-left: 3px solid var(--gmcp-warn);
+  padding: 6px 8px;
+  background: rgba(245, 158, 11, 0.12);
+  font-size: 12px;
+}
+
+.preview-box {
+  margin: 0;
+  padding: 8px;
+  border: 1px solid var(--gmcp-border);
+  border-radius: 6px;
+  max-height: 280px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11.5px;
+}
+
+.muted {
+  color: var(--gmcp-muted);
+  font-size: 12px;
+}

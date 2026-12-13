@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "gemini-web": {
+      "command": "node",
+      "args": [
+        "dist/src/index.js"
+      ]
+    }
+  }
+}

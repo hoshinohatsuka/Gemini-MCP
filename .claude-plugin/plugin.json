@@ -1,0 +1,7 @@
+{
+  "name": "gemini-web",
+  "version": "0.1.0",
+  "description": "CDP-backed MCP bridge delegating planning, architecture, code review, and batch workspace context to Gemini Web.",
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills"
+}

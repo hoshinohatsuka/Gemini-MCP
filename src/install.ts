@@ -1,0 +1,428 @@
+// Cross-host plugin installer adapted in part from keli-wen/cospan@2b8b89c
+// (src/hosts/install/installer.mjs & templates.mjs, MIT, Copyright (c) 2026 Keli Wen).
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { writeFileAtomicAsync } from "./fs-utils.js";
+
+export type InstallHost = "agy" | "claude" | "codex" | "all";
+
+export interface InstallOptions {
+  host: InstallHost;
+  dryRun: boolean;
+  updateMcp: boolean;
+  json: boolean;
+  help: boolean;
+  pluginsDir?: string;
+  claudeDir?: string;
+  codexDir?: string;
+  mcpConfigPath?: string;
+}
+
+export interface HostInstallAction {
+  host: "agy" | "claude" | "codex";
+  bundle_dir: string;
+  files: string[];
+  sidecar?: string;
+}
+
+export interface InstallReport {
+  ok: true;
+  dry_run: boolean;
+  package_root: string;
+  hosts: HostInstallAction[];
+  mcp_config?: {
+    path: string;
+    updated: boolean;
+    dry_run: boolean;
+    preserved_servers: string[];
+  };
+}
+
+function resolvePackageRoot(): string {
+  const here = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(here, ".."),
+    path.resolve(here, "..", ".."),
+  ];
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, "package.json"))) {
+      return candidate;
+    }
+  }
+  throw new Error(`Could not locate package root from ${here}`);
+}
+
+function isInsideOrSameDir(candidate: string, ancestor: string): boolean {
+  const rel = path.relative(path.resolve(ancestor), path.resolve(candidate));
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+function assertSafeTargetDir(targetDir: string, packageRoot: string, label: string): void {
+  if (isInsideOrSameDir(targetDir, packageRoot)) {
+    throw new Error(
+      `Refusing to write ${label} inside repository root (${packageRoot}): ${targetDir}`
+    );
+  }
+}
+
+function readPackagedSkill(packageRoot: string): string {
+  const skillPath = path.join(packageRoot, "docs", "gemini-web-planner", "SKILL.md");
+  if (!fs.existsSync(skillPath)) {
+    throw new Error(`Missing packaged skill file: ${skillPath}`);
+  }
+  return fs.readFileSync(skillPath, "utf8");
+}
+
+function renderAgySidecarManifest(packageRoot: string): Record<string, unknown> {
+  const sidecarEntry = path.join(packageRoot, "dist", "src", "sidecar", "server.js");
+  return {
+    command: process.execPath,
+    args: [sidecarEntry],
+    restart_policy: "always",
+    display_name: "Gemini Web Board",
+    description:
+      "Live job board for Gemini Web MCP tasks, showing phase progress, attention states, and <=16 KiB previews.",
+    has_web_ui: true,
+    agent_permissions: {
+      allows_user_interactions: false,
+    },
+    ui_config: {
+      display_name: "Gemini Web",
+      views: [
+        {
+          path: "/",
+          entrypoint: "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+          title: "Gemini Web",
+        },
+        {
+          path: "/",
+          entrypoint: "SIDECAR_UI_ENTRYPOINT_SIDEBAR",
+          title: "Gemini Web",
+        },
+      ],
+    },
+  };
+}
+
+function renderInstalledMcpConfig(packageRoot: string): Record<string, unknown> {
+  return {
+    mcpServers: {
+      "gemini-web": {
+        command: process.execPath,
+        args: [path.join(packageRoot, "dist", "src", "index.js")],
+      },
+    },
+  };
+}
+
+async function writeTextFile(filePath: string, content: string, dryRun: boolean): Promise<void> {
+  if (dryRun) return;
+  await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
+  await writeFileAtomicAsync(filePath, content);
+}
+
+async function writeJsonFile(
+  filePath: string,
+  payload: unknown,
+  dryRun: boolean
+): Promise<void> {
+  await writeTextFile(filePath, JSON.stringify(payload, null, 2) + "\n", dryRun);
+}
+
+async function installAgyBundle(params: {
+  packageRoot: string;
+  pluginsRoot: string;
+  skillContent: string;
+  dryRun: boolean;
+}): Promise<HostInstallAction> {
+  const { packageRoot, pluginsRoot, skillContent, dryRun } = params;
+  const pluginDir = path.join(pluginsRoot, "gemini-web");
+  assertSafeTargetDir(pluginDir, packageRoot, "Antigravity plugin");
+
+  const skillPath = path.join(pluginDir, "skills", "gemini-web-planner", "SKILL.md");
+  const sidecarPath = path.join(pluginDir, "sidecars", "gemini-web-board", "sidecar.json");
+  const manifestPath = path.join(pluginDir, "plugin.json");
+  const readmePath = path.join(pluginDir, "README.md");
+
+  const srcManifest = JSON.parse(
+    fs.readFileSync(path.join(packageRoot, ".antigravity-plugin", "plugin.json"), "utf8")
+  ) as Record<string, unknown>;
+
+  await writeTextFile(skillPath, skillContent, dryRun);
+  await writeJsonFile(sidecarPath, renderAgySidecarManifest(packageRoot), dryRun);
+  await writeJsonFile(manifestPath, srcManifest, dryRun);
+  await writeTextFile(
+    readmePath,
+    "# Gemini Web MCP (Antigravity Plugin)\n\nGenerated by `gemini-mcp install --host agy`.\n",
+    dryRun
+  );
+
+  return {
+    host: "agy",
+    bundle_dir: pluginDir,
+    files: [manifestPath, skillPath, sidecarPath, readmePath],
+    sidecar: sidecarPath,
+  };
+}
+
+async function installCodexOrClaudeBundle(params: {
+  host: "claude" | "codex";
+  packageRoot: string;
+  pluginsRoot: string;
+  skillContent: string;
+  dryRun: boolean;
+}): Promise<HostInstallAction> {
+  const { host, packageRoot, pluginsRoot, skillContent, dryRun } = params;
+  const pluginDir = path.join(pluginsRoot, "gemini-web");
+  assertSafeTargetDir(pluginDir, packageRoot, `${host} plugin`);
+
+  const metaDirName = host === "claude" ? ".claude-plugin" : ".codex-plugin";
+  const manifestSrc = path.join(packageRoot, metaDirName, "plugin.json");
+  const manifestDest = path.join(pluginDir, metaDirName, "plugin.json");
+  const mcpDest = path.join(pluginDir, ".mcp.json");
+  const skillDest = path.join(pluginDir, "skills", "gemini-web-planner", "SKILL.md");
+  const readmeDest = path.join(pluginDir, "README.md");
+
+  const manifestPayload = JSON.parse(fs.readFileSync(manifestSrc, "utf8")) as Record<string, unknown>;
+  await writeJsonFile(manifestDest, manifestPayload, dryRun);
+  await writeJsonFile(mcpDest, renderInstalledMcpConfig(packageRoot), dryRun);
+  await writeTextFile(skillDest, skillContent, dryRun);
+  await writeTextFile(
+    readmeDest,
+    `# Gemini Web MCP (${host} Plugin)\n\nGenerated by \`gemini-mcp install --host ${host}\`.\n`,
+    dryRun
+  );
+
+  return {
+    host,
+    bundle_dir: pluginDir,
+    files: [manifestDest, mcpDest, skillDest, readmeDest],
+  };
+}
+
+async function mergeMcpConfigFile(params: {
+  packageRoot: string;
+  mcpConfigPath: string;
+  dryRun: boolean;
+}): Promise<InstallReport["mcp_config"]> {
+  const { packageRoot, mcpConfigPath, dryRun } = params;
+  assertSafeTargetDir(path.dirname(mcpConfigPath), packageRoot, "MCP config");
+
+  let existing: Record<string, unknown> = {};
+  if (fs.existsSync(mcpConfigPath)) {
+    const rawText = fs.readFileSync(mcpConfigPath, "utf8");
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch (err) {
+      throw new Error(
+        `Malformed JSON in MCP config (${mcpConfigPath}); aborting without modifying file: ${
+          err instanceof Error ? err.message : String(err)
+        }`,
+        { cause: err }
+      );
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`Invalid MCP config (${mcpConfigPath}): top-level JSON must be an object.`);
+    }
+    existing = parsed as Record<string, unknown>;
+  }
+
+  const prevServers =
+    existing.mcpServers && typeof existing.mcpServers === "object" && !Array.isArray(existing.mcpServers)
+      ? { ...(existing.mcpServers as Record<string, unknown>) }
+      : {};
+  const preservedServers = Object.keys(prevServers).filter((name) => name !== "gemini-web");
+
+  const nextPayload: Record<string, unknown> = {
+    ...existing,
+    mcpServers: {
+      ...prevServers,
+      "gemini-web": {
+        command: process.execPath,
+        args: [path.join(packageRoot, "dist", "src", "index.js")],
+      },
+    },
+  };
+
+  if (!dryRun) {
+    await fs.promises.mkdir(path.dirname(mcpConfigPath), { recursive: true });
+    await writeFileAtomicAsync(mcpConfigPath, JSON.stringify(nextPayload, null, 2) + "\n");
+  }
+
+  return {
+    path: mcpConfigPath,
+    updated: !dryRun,
+    dry_run: dryRun,
+    preserved_servers: preservedServers,
+  };
+}
+
+function readNextArg(argv: string[], index: number, flag: string): string {
+  const val = argv[index + 1];
+  if (val === undefined) {
+    throw new Error(`Missing value after ${flag}`);
+  }
+  return val;
+}
+
+export function parseInstallArgs(argv: string[]): InstallOptions {
+  const opts: InstallOptions = {
+    host: "agy",
+    dryRun: false,
+    updateMcp: false,
+    json: false,
+    help: false,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--dry-run") {
+      opts.dryRun = true;
+    } else if (arg === "--update-mcp") {
+      opts.updateMcp = true;
+    } else if (arg === "--json") {
+      opts.json = true;
+    } else if (arg === "--help" || arg === "-h") {
+      opts.help = true;
+    } else if (arg === "--host") {
+      const hostVal = readNextArg(argv, i, "--host");
+      i += 1;
+      if (hostVal !== "agy" && hostVal !== "claude" && hostVal !== "codex" && hostVal !== "all") {
+        throw new Error(`Invalid --host value "${hostVal}". Expected agy, claude, codex, or all.`);
+      }
+      opts.host = hostVal;
+    } else if (arg === "--plugins-dir") {
+      opts.pluginsDir = readNextArg(argv, i, "--plugins-dir");
+      i += 1;
+    } else if (arg === "--claude-dir") {
+      opts.claudeDir = readNextArg(argv, i, "--claude-dir");
+      i += 1;
+    } else if (arg === "--codex-dir") {
+      opts.codexDir = readNextArg(argv, i, "--codex-dir");
+      i += 1;
+    } else if (arg === "--mcp-config") {
+      opts.mcpConfigPath = readNextArg(argv, i, "--mcp-config");
+      i += 1;
+    }
+  }
+  return opts;
+}
+
+export async function runInstall(options: Partial<InstallOptions> = {}): Promise<InstallReport> {
+  const packageRoot = resolvePackageRoot();
+  const host: InstallHost = options.host ?? "agy";
+  const dryRun = Boolean(options.dryRun);
+  const skillContent = readPackagedSkill(packageRoot);
+
+  const selectedHosts: Array<"agy" | "claude" | "codex"> =
+    host === "all" ? ["agy", "claude", "codex"] : [host];
+
+  const hosts: HostInstallAction[] = [];
+  for (const h of selectedHosts) {
+    if (h === "agy") {
+      const pluginsRoot = path.resolve(
+        options.pluginsDir ?? path.join(os.homedir(), ".gemini", "config", "plugins")
+      );
+      hosts.push(
+        await installAgyBundle({ packageRoot, pluginsRoot, skillContent, dryRun })
+      );
+    } else if (h === "claude") {
+      const pluginsRoot = path.resolve(
+        options.claudeDir ?? path.join(os.homedir(), ".claude", "plugins")
+      );
+      hosts.push(
+        await installCodexOrClaudeBundle({
+          host: "claude",
+          packageRoot,
+          pluginsRoot,
+          skillContent,
+          dryRun,
+        })
+      );
+    } else {
+      const pluginsRoot = path.resolve(
+        options.codexDir ?? path.join(os.homedir(), ".codex", "plugins")
+      );
+      hosts.push(
+        await installCodexOrClaudeBundle({
+          host: "codex",
+          packageRoot,
+          pluginsRoot,
+          skillContent,
+          dryRun,
+        })
+      );
+    }
+  }
+
+  let mcpConfigResult: InstallReport["mcp_config"];
+  if (options.updateMcp) {
+    const mcpConfigPath = path.resolve(
+      options.mcpConfigPath ?? path.join(os.homedir(), ".gemini", "antigravity", "mcp_config.json")
+    );
+    mcpConfigResult = await mergeMcpConfigFile({ packageRoot, mcpConfigPath, dryRun });
+  }
+
+  return {
+    ok: true,
+    dry_run: dryRun,
+    package_root: packageRoot,
+    hosts,
+    ...(mcpConfigResult ? { mcp_config: mcpConfigResult } : {}),
+  };
+}
+
+function formatInstallText(report: InstallReport): string {
+  const prefix = report.dry_run ? "[dry-run] " : "";
+  const lines = [`Gemini-MCP Host Installer (${report.dry_run ? "dry-run" : "applied"})`];
+  for (const h of report.hosts) {
+    lines.push(`${prefix}${h.host}: ${h.bundle_dir} (${h.files.length} files)`);
+  }
+  if (report.mcp_config) {
+    lines.push(
+      `${prefix}mcp_config: ${report.mcp_config.path} (preserved: ${report.mcp_config.preserved_servers.join(", ") || "none"})`
+    );
+  }
+  return lines.join("\n");
+}
+
+function printInstallHelp(): void {
+  process.stdout.write(
+    [
+      "Usage: gemini-mcp install [--host agy|claude|codex|all] [--dry-run] [--update-mcp] [--json]",
+      "",
+      "  --host <target>     Host bundle to install: agy (default), claude, codex, or all",
+      "  --dry-run           Preview destination paths without writing files",
+      "  --update-mcp        Safely merge mcpServers.gemini-web into mcp_config.json",
+      "  --plugins-dir <p>   Override Antigravity plugins directory",
+      "  --claude-dir <p>    Override Claude Code plugins directory",
+      "  --codex-dir <p>     Override Codex plugins directory",
+      "  --mcp-config <p>    Override mcp_config.json path for --update-mcp",
+      "  --json              Emit machine-readable JSON",
+    ].join("\n") + "\n"
+  );
+}
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMain) {
+  try {
+    const opts = parseInstallArgs(process.argv.slice(2));
+    if (opts.help) {
+      printInstallHelp();
+      process.exit(0);
+    }
+    const report = await runInstall(opts);
+    process.stdout.write(
+      opts.json ? `${JSON.stringify(report, null, 2)}\n` : `${formatInstallText(report)}\n`
+    );
+  } catch (err) {
+    process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+    process.exitCode = 1;
+  }
+}

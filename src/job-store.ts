@@ -512,9 +512,12 @@ export async function listRecentJobs(
     .map((entry) => entry.name)
     .sort((a, b) => b.localeCompare(a));
 
+  const scanCap = Math.max(clampedLimit * 4, 25);
+  const cutoffSecond = jobIds[scanCap - 1]?.slice(0, 15);
   const summaries: JobSummary[] = [];
-  for (const jobId of jobIds) {
-    if (summaries.length >= clampedLimit) break;
+  for (let i = 0; i < jobIds.length; i++) {
+    const jobId = jobIds[i];
+    if (i >= scanCap && jobId.slice(0, 15) !== cutoffSecond) break;
     try {
       const { meta } = await readJobFromDisk(runsDir, jobId, logger);
       summaries.push(toJobSummary(meta));
@@ -525,7 +528,13 @@ export async function listRecentJobs(
       });
     }
   }
-  return summaries;
+  summaries.sort((a, b) => {
+    const aMs = Date.parse(a.created_at);
+    const bMs = Date.parse(b.created_at);
+    if (Number.isFinite(aMs) && Number.isFinite(bMs) && bMs !== aMs) return bMs - aMs;
+    return b.updated_at.localeCompare(a.updated_at) || b.job_id.localeCompare(a.job_id);
+  });
+  return summaries.slice(0, clampedLimit);
 }
 
 export async function getLatestJobId(

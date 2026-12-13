@@ -1,0 +1,13 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "gemini-web",
+  "displayName": "Gemini Web MCP",
+  "version": "0.1.0",
+  "description": "Local CDP-backed MCP bridge for delegating planning, architecture reviews, QA, and context-bundled workspace files to Gemini Web with deterministic stream verdicts and Sidecar observability.",
+  "repository": "https://github.com/hoshinohatsuka/Gemini-MCP",
+  "suggestedPrompts": [
+    "Check Gemini Web readiness with gemini_status and send our architecture plan in chat mode",
+    "Review the current git diff via gemini_send(intent='review', mode='chat')",
+    "Continue the latest Gemini Web review thread with continue_last=true"
+  ]
+}
