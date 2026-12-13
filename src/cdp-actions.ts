@@ -393,6 +393,7 @@ export async function attachFiles(params: {
       });
     }
     if ((await countChips()) >= beforeCount + attachedPaths.length) {
+      await page.keyboard.press("Escape").catch(() => {});
       return;
     }
     await sleep(350);
@@ -458,6 +459,27 @@ async function clickBenignOverlayDismissButton(page: Page): Promise<boolean> {
   return false;
 }
 
+async function dismissBenignOverlayAndRetry(
+  page: Page,
+  target: Locator,
+  selectors: SelectorsConfig,
+  logger: Logger | undefined,
+  actionName: string
+): Promise<boolean> {
+  await throwIfAuthOrCaptcha(page, selectors);
+  logger?.warn(`${actionName}: click intercepted; dismissing benign overlay`);
+  await page.keyboard.press("Escape").catch(() => {});
+  await sleep(200);
+  await clickBenignOverlayDismissButton(page);
+  try {
+    await target.click({ timeout: 2500 });
+    return true;
+  } catch {
+    await throwIfAuthOrCaptcha(page, selectors);
+    return false;
+  }
+}
+
 async function focusComposerSafely(params: {
   page: Page;
   composer: Locator;
@@ -469,17 +491,46 @@ async function focusComposerSafely(params: {
     await composer.click({ timeout: 3000 });
     return;
   } catch {
-    await throwIfAuthOrCaptcha(page, selectors);
-    logger?.warn("focusComposerSafely: composer click intercepted; dismissing benign overlay");
-    await page.keyboard.press("Escape").catch(() => {});
-    await sleep(200);
-    await clickBenignOverlayDismissButton(page);
-    try {
-      await composer.click({ timeout: 3000 });
-    } catch {
-      await throwIfAuthOrCaptcha(page, selectors);
+    const retried = await dismissBenignOverlayAndRetry(
+      page,
+      composer,
+      selectors,
+      logger,
+      "focusComposerSafely"
+    );
+    if (!retried) {
       await composer.focus({ timeout: 2000 });
     }
+  }
+}
+
+async function triggerSendSafely(params: {
+  page: Page;
+  composer: Locator;
+  sendBtn: Locator | null;
+  selectors: SelectorsConfig;
+  logger: Logger;
+}): Promise<boolean> {
+  const { page, composer, sendBtn, selectors, logger } = params;
+  if (!sendBtn) {
+    await page.keyboard.press("Enter");
+    return false;
+  }
+  try {
+    await sendBtn.click({ timeout: 3000 });
+    return true;
+  } catch {
+    const retried = await dismissBenignOverlayAndRetry(
+      page,
+      sendBtn,
+      selectors,
+      logger,
+      "triggerSendSafely"
+    );
+    if (retried) return true;
+    await composer.focus({ timeout: 2000 }).catch(() => {});
+    await page.keyboard.press("Enter");
+    return false;
   }
 }
 
@@ -544,14 +595,16 @@ export async function insertPromptAndConfirmSend(params: {
 
   const beforeResponses = await countResponses(page, config.selectors);
   const sendBtn = await firstVisible(page, config.selectors.sendButton);
-  if (sendBtn) {
-    await sendBtn.click({ timeout: 5000 });
-  } else {
-    await page.keyboard.press("Enter");
-  }
+  const usedButton = await triggerSendSafely({
+    page,
+    composer,
+    sendBtn,
+    selectors: config.selectors,
+    logger,
+  });
   logger.info("executeSend: send_triggered", {
     job_id: jobId,
-    usedButton: Boolean(sendBtn),
+    usedButton,
     beforeResponsesCount: beforeResponses.count,
   });
 
