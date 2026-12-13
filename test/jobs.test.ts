@@ -326,4 +326,56 @@ describe("JobManager", () => {
     ) as { status: string };
     assert.equal(sentinel.status, "attention");
   });
+
+  it("supports continue_job_id, continue_last, optional getResult job_id, and conflict validation", async () => {
+    const driver = new FakeDriver(config, {
+      behavior: "fast",
+      delayMs: 5,
+      replyMarkdown: "## First reply",
+    });
+    const manager = new JobManager(config, driver, createLogger(homeDir));
+
+    const first = await manager.submit(makeBaseInput({ wait_seconds: 5 }));
+    assert.equal(first.status, "done");
+    assert.ok(first.conversation_url?.startsWith("https://gemini.google.com/"));
+
+    const latestViaOmittedId = await manager.getResult(undefined, 0);
+    assert.equal(latestViaOmittedId.job_id, first.job_id);
+
+    const contById = await manager.submit(
+      makeBaseInput({ continue_job_id: first.job_id, wait_seconds: 5 })
+    );
+    assert.equal(contById.status, "done");
+    assert.equal(contById.conversation_url, first.conversation_url);
+    assert.ok(
+      contById.warnings.some((w) => w.includes(`Continuing conversation thread from job ${first.job_id}`))
+    );
+
+    const contByLast = await manager.submit(
+      makeBaseInput({ continue_last: true, wait_seconds: 5 })
+    );
+    assert.equal(contByLast.status, "done");
+    assert.equal(contByLast.conversation_url, first.conversation_url);
+
+    await assert.rejects(
+      () =>
+        manager.submit(
+          makeBaseInput({
+            conversation_url: "https://gemini.google.com/app/explicit",
+            continue_last: true,
+          })
+        ),
+      (err: unknown) => (err as { code?: string })?.code === "INVALID_INPUT"
+    );
+
+    const noUrlDriver = new FakeDriver(config, { behavior: "login_required" });
+    const noUrlMgr = new JobManager(config, noUrlDriver, createLogger(homeDir));
+    const failedJob = await noUrlMgr.submit(makeBaseInput({ wait_seconds: 5 }));
+    assert.equal(failedJob.conversation_url, undefined);
+
+    await assert.rejects(
+      () => noUrlMgr.submit(makeBaseInput({ continue_job_id: failedJob.job_id })),
+      (err: unknown) => (err as { code?: string })?.code === "INVALID_INPUT"
+    );
+  });
 });

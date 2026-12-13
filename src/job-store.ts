@@ -24,6 +24,7 @@ import {
   JobResult,
   JobStatus,
   JobStatusSentinel,
+  JobSummary,
   Logger,
   McpToolError,
   SkippedFileEntry,
@@ -476,4 +477,93 @@ export function assembleJobResult(params: {
     timing: meta.timing,
     ...(meta.error ? { error: meta.error } : {}),
   };
+}
+
+export function toJobSummary(meta: JobMeta): JobSummary {
+  const status: JobStatus = meta.status === "running" ? "pending" : meta.status;
+  return {
+    job_id: meta.job_id,
+    status,
+    intent: meta.intent,
+    mode_requested: meta.mode_requested,
+    ...(meta.mode_verified ? { mode_verified: meta.mode_verified } : {}),
+    ...(meta.conversation_url ? { conversation_url: meta.conversation_url } : {}),
+    created_at: meta.created_at,
+    updated_at: meta.updated_at,
+    ...(meta.finished_at ? { finished_at: meta.finished_at } : {}),
+    ...(meta.error?.code ? { error_code: meta.error.code } : {}),
+  };
+}
+
+export async function listRecentJobs(
+  runsDir: string,
+  limit = 10,
+  logger?: Logger
+): Promise<JobSummary[]> {
+  const clampedLimit = Math.max(0, Math.min(limit, 50));
+  if (clampedLimit === 0) return [];
+
+  const entries = await fs.promises
+    .readdir(runsDir, { withFileTypes: true })
+    .catch(() => [] as fs.Dirent[]);
+
+  const jobIds = entries
+    .filter((entry) => entry.isDirectory() && JOB_ID_PATTERN.test(entry.name))
+    .map((entry) => entry.name)
+    .sort((a, b) => b.localeCompare(a));
+
+  const summaries: JobSummary[] = [];
+  for (const jobId of jobIds) {
+    if (summaries.length >= clampedLimit) break;
+    try {
+      const { meta } = await readJobFromDisk(runsDir, jobId, logger);
+      summaries.push(toJobSummary(meta));
+    } catch (err) {
+      logger?.warn("Skipping unreadable run directory", {
+        job_id: jobId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  return summaries;
+}
+
+export async function getLatestJobId(
+  runsDir: string,
+  logger?: Logger
+): Promise<string | null> {
+  const recent = await listRecentJobs(runsDir, 1, logger);
+  return recent[0]?.job_id ?? null;
+}
+
+export async function resolveContinueConversationUrl(
+  runsDir: string,
+  opts: { jobId?: string; latest?: boolean },
+  logger?: Logger
+): Promise<{ job_id: string; conversation_url: string }> {
+  if (opts.jobId) {
+    if (!JOB_ID_PATTERN.test(opts.jobId)) {
+      throw new McpToolError("JOB_NOT_FOUND", `Invalid continue_job_id format: ${opts.jobId}`);
+    }
+    const { meta } = await readJobFromDisk(runsDir, opts.jobId, logger);
+    if (!meta.conversation_url) {
+      throw new McpToolError(
+        "INVALID_INPUT",
+        `Job "${opts.jobId}" does not have a conversation_url to continue.`,
+        { hint: "Pass an explicit conversation_url or choose a job that opened a Gemini thread." }
+      );
+    }
+    return { job_id: meta.job_id, conversation_url: meta.conversation_url };
+  }
+
+  const recent = await listRecentJobs(runsDir, 20, logger);
+  const withUrl = recent.find((item) => Boolean(item.conversation_url));
+  if (!withUrl || !withUrl.conversation_url) {
+    throw new McpToolError(
+      "INVALID_INPUT",
+      "No recent job with a recorded conversation_url was found for continue_last.",
+      { hint: "Start a conversation first or pass an explicit conversation_url." }
+    );
+  }
+  return { job_id: withUrl.job_id, conversation_url: withUrl.conversation_url };
 }

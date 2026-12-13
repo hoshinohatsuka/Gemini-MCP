@@ -99,6 +99,12 @@ describe("stdio MCP integration", () => {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const entry = path.resolve(here, "..", "src", "index.js");
 
+    fs.writeFileSync(
+      path.join(homeDir, "config.json"),
+      JSON.stringify({ limits: { minIntervalSeconds: 0 } }),
+      "utf8"
+    );
+
     const client = createLineRpcClient(entry, {
       GEMINI_DRIVER: "fake",
       GEMINI_MCP_HOME: homeDir,
@@ -168,9 +174,59 @@ describe("stdio MCP integration", () => {
         arguments: { job_id: sendJson.job_id, wait_seconds: 0 },
       });
       const fetchText = ((fetchRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
-      const fetchJson = JSON.parse(fetchText) as { status: string; job_id: string };
+      const fetchJson = JSON.parse(fetchText) as {
+        status: string;
+        job_id: string;
+        conversation_url?: string;
+      };
       assert.equal(fetchJson.status, "done");
       assert.equal(fetchJson.job_id, sendJson.job_id);
+      assert.ok(fetchJson.conversation_url);
+
+      const contRes = await client.request(6, "tools/call", {
+        name: "gemini_send",
+        arguments: {
+          prompt: "Follow-up in same thread",
+          intent: "plan",
+          mode: "chat",
+          continue_last: true,
+          wait_seconds: 5,
+        },
+      });
+      const contText = ((contRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
+      const contJson = JSON.parse(contText) as {
+        status: string;
+        job_id: string;
+        conversation_url?: string;
+      };
+      assert.equal(contJson.status, "done");
+      assert.equal(contJson.conversation_url, fetchJson.conversation_url);
+
+      const latestRes = await client.request(7, "tools/call", {
+        name: "gemini_result",
+        arguments: {},
+      });
+      const latestText = ((latestRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
+      const latestJson = JSON.parse(latestText) as { status: string; job_id: string };
+      assert.equal(latestJson.status, "done");
+      assert.equal(latestJson.job_id, contJson.job_id);
+
+      const statusAfterRes = await client.request(8, "tools/call", {
+        name: "gemini_status",
+        arguments: {},
+      });
+      const statusAfterText = (
+        (statusAfterRes.result?.content as Array<{ text: string }>)[0] ?? {}
+      ).text;
+      const statusAfterJson = JSON.parse(statusAfterText) as {
+        recent_jobs?: Array<{ job_id: string }>;
+        config_layers?: Array<{ name: string }>;
+        config_provenance?: Array<{ key: string }>;
+      };
+      assert.ok((statusAfterJson.recent_jobs?.length ?? 0) >= 2);
+      assert.equal(statusAfterJson.recent_jobs?.[0].job_id, contJson.job_id);
+      assert.ok((statusAfterJson.config_layers?.length ?? 0) >= 4);
+      assert.ok((statusAfterJson.config_provenance?.length ?? 0) >= 3);
     } finally {
       await client.close();
     }

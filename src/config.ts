@@ -2,13 +2,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { AppConfig, Logger } from "./types.js";
+import {
+  AppConfig,
+  ConfigLayerInfo,
+  ConfigProvenanceEntry,
+  Logger,
+} from "./types.js";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function deepMerge<T extends Record<string, unknown>>(base: T, override: Record<string, unknown>): T {
+function deepMerge<T extends Record<string, unknown>>(
+  base: T,
+  override: Record<string, unknown>
+): T {
   const result: Record<string, unknown> = { ...base };
   for (const [key, val] of Object.entries(override)) {
     if (val === undefined) continue;
@@ -20,6 +28,96 @@ function deepMerge<T extends Record<string, unknown>>(base: T, override: Record<
     }
   }
   return result as T;
+}
+
+function readJsonObjectFile(filePath: string, layerLabel: string): Record<string, unknown> {
+  let rawText: string;
+  try {
+    rawText = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    throw new Error(
+      `Failed to read ${layerLabel} config at ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new Error(
+      `Malformed JSON in ${layerLabel} config (${filePath}): ${err instanceof Error ? err.message : String(err)}`,
+      { cause: err }
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Invalid ${layerLabel} config (${filePath}): top-level value must be a JSON object.`);
+  }
+  return parsed;
+}
+
+const TRACKED_LIMIT_KEYS = [
+  "maxQueueSize",
+  "defaultWaitSeconds",
+  "responseTimeoutSeconds",
+  "stableSeconds",
+  "minIntervalSeconds",
+  "maxJobsPerHour",
+  "maxRetainedRuns",
+  "maxInlineResponseBytes",
+];
+
+function recordObjectProvenance(
+  provenance: Map<string, ConfigProvenanceEntry>,
+  layer: Record<string, unknown>,
+  source: ConfigProvenanceEntry["source"],
+  filePath?: string
+): void {
+  const meta = filePath ? { path: filePath } : {};
+  for (const key of ["cdpUrl", "baseUrl", "allowTaskMode"]) {
+    if (layer[key] !== undefined) {
+      provenance.set(key, { key, value: layer[key], source, ...meta });
+    }
+  }
+  if (isPlainObject(layer.limits)) {
+    for (const key of TRACKED_LIMIT_KEYS) {
+      if (layer.limits[key] !== undefined) {
+        const fullKey = `limits.${key}`;
+        provenance.set(fullKey, { key: fullKey, value: layer.limits[key], source, ...meta });
+      }
+    }
+  }
+  for (const section of ["upload", "selectors"]) {
+    if (layer[section] !== undefined) {
+      provenance.set(section, { key: section, value: source, source, ...meta });
+    }
+  }
+}
+
+function mergeFileLayerIfPresent(params: {
+  name: "user" | "explicit";
+  filePath?: string;
+  mustExist: boolean;
+  merged: Record<string, unknown>;
+  configSource: string;
+  layers: ConfigLayerInfo[];
+  provenance: Map<string, ConfigProvenanceEntry>;
+}): { merged: Record<string, unknown>; configSource: string } {
+  const { name, filePath, mustExist, merged, configSource, layers, provenance } = params;
+  if (!filePath) {
+    layers.push({ name, loaded: false });
+    return { merged, configSource };
+  }
+  if (!fs.existsSync(filePath)) {
+    if (mustExist) {
+      throw new Error(`GEMINI_CONFIG_PATH does not exist: ${filePath}`);
+    }
+    layers.push({ name, path: filePath, loaded: false });
+    return { merged, configSource };
+  }
+  const raw = readJsonObjectFile(filePath, name);
+  recordObjectProvenance(provenance, raw, name, filePath);
+  layers.push({ name, path: filePath, loaded: true, keys: Object.keys(raw) });
+  return { merged: deepMerge(merged, raw), configSource: filePath };
 }
 
 function resolveDefaultConfigPath(): string {
@@ -70,44 +168,106 @@ function parseAllowedRoots(raw: string | undefined): string[] {
     .map((s) => path.resolve(s));
 }
 
-export function loadConfig(overrideEnv: NodeJS.ProcessEnv = process.env): AppConfig {
-  const defaultConfigPath = resolveDefaultConfigPath();
-  const rawDefault = JSON.parse(fs.readFileSync(defaultConfigPath, "utf8")) as Record<string, unknown>;
+function resolveEnvKeys(overrideEnv: NodeJS.ProcessEnv): string[] {
+  return [
+    "GEMINI_CONFIG_PATH",
+    "GEMINI_MCP_HOME",
+    "GEMINI_CHROME_PROFILE",
+    "GEMINI_CDP_URL",
+    "GEMINI_BASE_URL",
+    "GEMINI_ALLOW_TASK_MODE",
+    "GEMINI_ALLOWED_ROOTS",
+  ].filter((k) => Boolean(overrideEnv[k]?.trim()));
+}
 
-  let configSource = defaultConfigPath;
-  let merged = rawDefault;
+function applyEnvSettings(
+  overrideEnv: NodeJS.ProcessEnv,
+  merged: Record<string, unknown>,
+  provenance: Map<string, ConfigProvenanceEntry>
+): {
+  homeDir: string;
+  chromeProfileDir: string;
+  cdpUrl: string;
+  baseUrl: string;
+  allowTaskMode: boolean;
+  allowedRoots: string[];
+} {
+  const envHome = overrideEnv.GEMINI_MCP_HOME?.trim();
+  const homeDir = path.resolve(envHome || path.join(os.homedir(), ".gemini-mcp"));
+  const envProfile = overrideEnv.GEMINI_CHROME_PROFILE?.trim();
+  const chromeProfileDir = path.resolve(
+    envProfile || path.join(overrideEnv.LOCALAPPDATA ?? os.homedir(), "Gemini-MCP", "chrome-profile")
+  );
+  const envCdp = overrideEnv.GEMINI_CDP_URL?.trim();
+  const cdpUrl = envCdp || String(merged.cdpUrl ?? "http://127.0.0.1:9222");
+  const envBase = overrideEnv.GEMINI_BASE_URL?.trim();
+  const baseUrl = envBase || String(merged.baseUrl ?? "https://gemini.google.com/app");
+  const allowTaskMode = parseAllowTaskMode(merged.allowTaskMode, overrideEnv);
+  const allowedRoots = parseAllowedRoots(overrideEnv.GEMINI_ALLOWED_ROOTS);
+
+  const setEnvProv = (key: string, value: unknown, envName: string, fallbackSource?: "builtin") => {
+    const isSet = Boolean(overrideEnv[envName]?.trim());
+    if (isSet) {
+      provenance.set(key, { key, value, source: "env", path: envName });
+    } else if (fallbackSource) {
+      provenance.set(key, { key, value, source: fallbackSource });
+    }
+  };
+  setEnvProv("cdpUrl", cdpUrl, "GEMINI_CDP_URL");
+  setEnvProv("baseUrl", baseUrl, "GEMINI_BASE_URL");
+  setEnvProv("allowTaskMode", allowTaskMode, "GEMINI_ALLOW_TASK_MODE");
+  setEnvProv("homeDir", homeDir, "GEMINI_MCP_HOME", "builtin");
+  setEnvProv("chromeProfileDir", chromeProfileDir, "GEMINI_CHROME_PROFILE", "builtin");
+  setEnvProv("allowedRoots", allowedRoots, "GEMINI_ALLOWED_ROOTS");
+
+  return { homeDir, chromeProfileDir, cdpUrl, baseUrl, allowTaskMode, allowedRoots };
+}
+
+export function loadConfig(overrideEnv: NodeJS.ProcessEnv = process.env): AppConfig {
+  const envHome = overrideEnv.GEMINI_MCP_HOME?.trim();
+  const homeDir = path.resolve(envHome || path.join(os.homedir(), ".gemini-mcp"));
+  const provenance = new Map<string, ConfigProvenanceEntry>();
+  const defaultConfigPath = resolveDefaultConfigPath();
+  const rawDefault = readJsonObjectFile(defaultConfigPath, "builtin");
+  recordObjectProvenance(provenance, rawDefault, "builtin", defaultConfigPath);
+
+  const layers: ConfigLayerInfo[] = [
+    { name: "builtin", path: defaultConfigPath, loaded: true, keys: Object.keys(rawDefault) },
+  ];
+
+  const afterUser = mergeFileLayerIfPresent({
+    name: "user",
+    filePath: path.join(homeDir, "config.json"),
+    mustExist: false,
+    merged: rawDefault,
+    configSource: defaultConfigPath,
+    layers,
+    provenance,
+  });
 
   const customPath = overrideEnv.GEMINI_CONFIG_PATH?.trim();
-  if (customPath) {
-    const resolvedCustom = path.resolve(customPath);
-    if (!fs.existsSync(resolvedCustom)) {
-      throw new Error(`GEMINI_CONFIG_PATH does not exist: ${resolvedCustom}`);
-    }
-    const rawCustom = JSON.parse(fs.readFileSync(resolvedCustom, "utf8")) as Record<string, unknown>;
-    merged = deepMerge(merged, rawCustom);
-    configSource = resolvedCustom;
-  }
+  const afterExplicit = mergeFileLayerIfPresent({
+    name: "explicit",
+    filePath: customPath ? path.resolve(customPath) : undefined,
+    mustExist: Boolean(customPath),
+    merged: afterUser.merged,
+    configSource: afterUser.configSource,
+    layers,
+    provenance,
+  });
 
-  const homeDir = path.resolve(
-    overrideEnv.GEMINI_MCP_HOME?.trim() || path.join(os.homedir(), ".gemini-mcp")
-  );
-  const chromeProfileDir = path.resolve(
-    overrideEnv.GEMINI_CHROME_PROFILE?.trim() ||
-      path.join(overrideEnv.LOCALAPPDATA ?? os.homedir(), "Gemini-MCP", "chrome-profile")
-  );
+  const envKeys = resolveEnvKeys(overrideEnv);
+  layers.push({ name: "env", loaded: envKeys.length > 0, keys: envKeys });
+  const effective = applyEnvSettings(overrideEnv, afterExplicit.merged, provenance);
 
   return {
-    cdpUrl: overrideEnv.GEMINI_CDP_URL?.trim() || String(merged.cdpUrl ?? "http://127.0.0.1:9222"),
-    baseUrl:
-      overrideEnv.GEMINI_BASE_URL?.trim() || String(merged.baseUrl ?? "https://gemini.google.com/app"),
-    allowTaskMode: parseAllowTaskMode(merged.allowTaskMode, overrideEnv),
-    homeDir,
-    chromeProfileDir,
-    allowedRoots: parseAllowedRoots(overrideEnv.GEMINI_ALLOWED_ROOTS),
-    configSource,
-    limits: merged.limits as AppConfig["limits"],
-    upload: merged.upload as AppConfig["upload"],
-    selectors: merged.selectors as AppConfig["selectors"],
+    ...effective,
+    configSource: afterExplicit.configSource,
+    configLayers: layers,
+    configProvenance: Array.from(provenance.values()),
+    limits: afterExplicit.merged.limits as AppConfig["limits"],
+    upload: afterExplicit.merged.upload as AppConfig["upload"],
+    selectors: afterExplicit.merged.selectors as AppConfig["selectors"],
   };
 }
 
@@ -120,7 +280,11 @@ export function createLogger(homeDir: string): Logger {
   }
   const logFile = path.join(logsDir, "server.log");
 
-  const write = (level: "INFO" | "WARN" | "ERROR", message: string, meta?: Record<string, unknown>) => {
+  const write = (
+    level: "INFO" | "WARN" | "ERROR",
+    message: string,
+    meta?: Record<string, unknown>
+  ) => {
     const suffix = meta && Object.keys(meta).length > 0 ? ` ${JSON.stringify(meta)}` : "";
     const line = `[${new Date().toISOString()}] [${level}] ${message}${suffix}\n`;
     process.stderr.write(line);

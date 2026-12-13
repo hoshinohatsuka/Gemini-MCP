@@ -2,6 +2,7 @@ import path from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { BrowserDriver } from "./driver.js";
+import { listRecentJobs } from "./job-store.js";
 import { JobManager } from "./jobs.js";
 import { ensureChromeRunning, openDailyBrowserWindow } from "./launcher.js";
 import { buildRecoveryHint } from "./observation.js";
@@ -51,16 +52,35 @@ function registerStatusTool(server: McpServer, deps: ToolDeps): void {
     "gemini_status",
     {
       description:
-        "Check CDP browser connectivity, Gemini Web login readiness, active mode (chat vs task), active model label, and job queue state.",
-      inputSchema: {},
+        "Check CDP browser connectivity, Gemini Web login readiness, active mode (chat vs task), active model label, queue state, recent jobs, and config provenance.",
+      inputSchema: {
+        recent_limit: z
+          .number()
+          .int()
+          .min(0)
+          .max(20)
+          .optional()
+          .default(5)
+          .describe("Number of recent jobs from runs history to include (0 omits recent_jobs)."),
+      },
     },
-    async () => {
+    async (args) => {
       try {
         const status = await deps.driver.getStatus();
         const queueState = deps.jobs.getQueueState();
+        const runsDir = path.join(deps.config.homeDir, "runs");
+        const recentJobs =
+          args.recent_limit > 0
+            ? await listRecentJobs(runsDir, args.recent_limit, deps.logger)
+            : undefined;
         return jsonResult({
           ...status,
           ...queueState,
+          ...(recentJobs ? { recent_jobs: recentJobs } : {}),
+          ...(deps.config.configLayers ? { config_layers: deps.config.configLayers } : {}),
+          ...(deps.config.configProvenance
+            ? { config_provenance: deps.config.configProvenance }
+            : {}),
         });
       } catch (err) {
         return errorResult(err);
@@ -202,6 +222,15 @@ function registerSendTool(server: McpServer, deps: ToolDeps): void {
           .string()
           .optional()
           .describe("Resume an existing https://gemini.google.com/... conversation thread."),
+        continue_job_id: z
+          .string()
+          .optional()
+          .describe("Continue the conversation_url recorded by an earlier job_id (cannot combine with conversation_url or continue_last)."),
+        continue_last: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Continue the most recent job's Gemini conversation_url (cannot combine with conversation_url or continue_job_id)."),
         reuse_current: z
           .boolean()
           .optional()
@@ -245,9 +274,13 @@ function registerResultTool(server: McpServer, deps: ToolDeps): void {
     "gemini_result",
     {
       description:
-        "Fetch the result or bounded <=8 KiB progress observation of a gemini_send job by job_id (supports synchronous waiting, disk/URL recovery across restarts, and observe_only live phase/excerpt checks).",
+        "Fetch the result or bounded <=8 KiB progress observation of a gemini_send job (defaults to the most recent job when job_id is omitted; supports wait_seconds, disk/URL recovery, and observe_only).",
       inputSchema: {
-        job_id: z.string().min(1).describe("Job ID returned by gemini_send."),
+        job_id: z
+          .string()
+          .min(1)
+          .optional()
+          .describe("Job ID returned by gemini_send. Omit to inspect the most recent job."),
         wait_seconds: z
           .number()
           .min(0)

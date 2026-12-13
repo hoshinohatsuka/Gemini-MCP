@@ -13,7 +13,7 @@ const SERVER_INSTRUCTIONS = [
   "2. Hard rule: intent='plan', 'architecture', and 'review' are strictly locked to mode='chat'. Never pass mode='task' for those intents.",
   "3. Attach workspace context via files / directories (and set base_dir when using relative paths). Omit `model` unless the user explicitly names one.",
   "4. If gemini_send returns status 'pending' or 'queued', do NOT re-submit gemini_send; wait with gemini_result(job_id, wait_seconds=30) or pass observe_only=true for a bounded <=8 KiB progress snapshot.",
-  "5. Reuse conversation_url (or reuse_current=true) for follow-up turns in the same thread.",
+  "5. Reuse conversation_url, continue_job_id, continue_last=true, or reuse_current=true for follow-up turns in the same thread; gemini_result() also defaults to the latest job when job_id is omitted.",
   "6. Never attempt to bypass LOGIN_REQUIRED or HUMAN_VERIFICATION_REQUIRED; when needs_user_action or recovery.requires_user_action is true, ask the user to sign in or finish verification in the visible Chrome window.",
 ].join(" ");
 

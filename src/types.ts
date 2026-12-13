@@ -136,6 +136,20 @@ export interface SelectorsConfig {
   streamingIndicators: string[];
 }
 
+export interface ConfigLayerInfo {
+  name: "builtin" | "user" | "explicit" | "env";
+  path?: string;
+  loaded: boolean;
+  keys?: string[];
+}
+
+export interface ConfigProvenanceEntry {
+  key: string;
+  value: unknown;
+  source: "builtin" | "user" | "explicit" | "env";
+  path?: string;
+}
+
 export interface AppConfig {
   cdpUrl: string;
   baseUrl: string;
@@ -144,6 +158,8 @@ export interface AppConfig {
   chromeProfileDir: string;
   allowedRoots: string[];
   configSource: string;
+  configLayers?: ConfigLayerInfo[];
+  configProvenance?: ConfigProvenanceEntry[];
   limits: LimitsConfig;
   upload: UploadConfig;
   selectors: SelectorsConfig;
@@ -195,6 +211,8 @@ export interface SendInput {
   raw_prompt: boolean;
   language: OutputLanguage;
   conversation_url?: string;
+  continue_job_id?: string;
+  continue_last?: boolean;
   reuse_current: boolean;
   force: boolean;
   model?: string;
@@ -322,14 +340,17 @@ export interface JobMeta {
   error?: JobError;
 }
 
-export interface JobStatusSentinel {
-  status: "done" | "attention" | "failed" | "canceled" | "incomplete";
-  finished_at: string;
-  conversation_url?: string;
+export interface JobSummary {
+  job_id: string;
+  status: JobStatus;
+  intent: Intent;
+  mode_requested: Mode;
   mode_verified?: Mode;
-  model_label?: string;
-  warnings?: string[];
-  error?: JobError;
+  conversation_url?: string;
+  created_at: string;
+  updated_at: string;
+  finished_at?: string;
+  error_code?: string;
 }
 
 export interface StatusReport {
@@ -350,6 +371,9 @@ export interface StatusReport {
   home_dir: string;
   active_job_id?: string | null;
   queued_job_ids?: string[];
+  recent_jobs?: JobSummary[];
+  config_layers?: ConfigLayerInfo[];
+  config_provenance?: ConfigProvenanceEntry[];
   message?: string;
 }
 

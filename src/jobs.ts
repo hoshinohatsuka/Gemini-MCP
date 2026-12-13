@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { ensureRuntimeDirs } from "./config.js";
+import { raceWithTimeout } from "./fs-utils.js";
 import { prepareUploads } from "./bundle.js";
 import { BrowserDriver, ExecuteSendHooks } from "./driver.js";
 import { buildPromptEnvelope } from "./envelope.js";
@@ -8,6 +9,7 @@ import {
   assembleJobResult,
   buildStatusSentinel,
   generateJobId,
+  getLatestJobId,
   hasCancelRequest,
   isAttentionErrorCode,
   JOB_ID_PATTERN,
@@ -19,6 +21,7 @@ import {
   pruneOldRuns,
   readJobFromDisk,
   readProgressFromDisk,
+  resolveContinueConversationUrl,
   resolveNeedsUserAction,
   resolveTerminalPhase,
 } from "./job-store.js";
@@ -54,23 +57,13 @@ interface ActiveTask {
   resolveDone: (res: JobResult) => void;
 }
 
-async function raceWithTimeout<T>(
-  promise: Promise<T>,
-  timeoutMs: number
-): Promise<T | "timeout"> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<"timeout">((resolve) => {
-        timer = setTimeout(() => resolve("timeout"), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer !== undefined) {
-      clearTimeout(timer);
-    }
-  }
+function needsProgress(publicStatus: JobStatus, options?: { observeOnly?: boolean }): boolean {
+  return (
+    Boolean(options?.observeOnly) ||
+    publicStatus === "queued" ||
+    publicStatus === "pending" ||
+    publicStatus === "incomplete"
+  );
 }
 
 export class JobManager {
@@ -102,19 +95,8 @@ export class JobManager {
 
   private collectActiveJobIds(): Set<string> {
     const activeIds = new Set<string>();
-    if (
-      this.activeTask &&
-      (this.activeTask.meta.status === "queued" || this.activeTask.meta.status === "running")
-    ) {
-      activeIds.add(this.activeTask.meta.job_id);
-    }
-    for (const queued of this.queue) {
-      activeIds.add(queued.meta.job_id);
-    }
     for (const [id, live] of this.liveTasks) {
-      if (live.meta.status === "queued" || live.meta.status === "running") {
-        activeIds.add(id);
-      }
+      if (live.meta.status === "queued" || live.meta.status === "running") activeIds.add(id);
     }
     return activeIds;
   }
@@ -177,17 +159,12 @@ export class JobManager {
   private toJobResult(task: ActiveTask, options?: { observeOnly?: boolean }): JobResult {
     const publicStatus: JobStatus =
       task.meta.status === "running" ? "pending" : task.meta.status;
-    const includeProgress =
-      Boolean(options?.observeOnly) ||
-      publicStatus === "queued" ||
-      publicStatus === "pending" ||
-      publicStatus === "incomplete";
     return assembleJobResult({
       meta: task.meta,
       publicStatus,
       responseMarkdown: task.responseMarkdown,
       maxInlineResponseBytes: this.config.limits.maxInlineResponseBytes ?? 262144,
-      progress: includeProgress ? task.progress.snapshot() : undefined,
+      progress: needsProgress(publicStatus, options) ? task.progress.snapshot() : undefined,
       observeOnly: options?.observeOnly,
     });
   }
@@ -205,41 +182,78 @@ export class JobManager {
         );
       }
     }
-
     const maxPerHour = this.config.limits.maxJobsPerHour;
-    if (maxPerHour > 0) {
-      const oneHourAgo = now - 3600_000;
-      while (this.recentSubmitTimestamps.length > 0 && this.recentSubmitTimestamps[0] < oneHourAgo) {
-        this.recentSubmitTimestamps.shift();
-      }
-      if (this.recentSubmitTimestamps.length >= maxPerHour) {
-        throw new McpToolError(
-          "RATE_LIMITED_LOCAL",
-          `Local hourly quota reached (${maxPerHour} jobs/hour).`,
-          { hint: "Wait before submitting or set limits.maxJobsPerHour=0 to disable." }
-        );
-      }
+    if (maxPerHour <= 0) return;
+    const oneHourAgo = now - 3600_000;
+    while (this.recentSubmitTimestamps.length > 0 && this.recentSubmitTimestamps[0] < oneHourAgo) {
+      this.recentSubmitTimestamps.shift();
+    }
+    if (this.recentSubmitTimestamps.length >= maxPerHour) {
+      throw new McpToolError("RATE_LIMITED_LOCAL", `Local hourly quota reached (${maxPerHour} jobs/hour).`, {
+        hint: "Wait before submitting or set limits.maxJobsPerHour=0 to disable.",
+      });
     }
   }
 
-  async submit(input: SendInput): Promise<JobResult> {
-    const validatedMode = validateRequestedMode({
-      intent: input.intent,
-      mode: input.mode,
-      taskReason: input.task_reason,
-      allowTaskMode: this.config.allowTaskMode,
-    });
-
-    const inFlightCount = (this.activeTask ? 1 : 0) + this.queue.length;
-    if (inFlightCount >= this.config.limits.maxQueueSize) {
+  private async resolveTargetConversationUrl(
+    input: SendInput
+  ): Promise<{ conversationUrl?: string; continuedFromJobId?: string }> {
+    const modeCount =
+      Number(Boolean(input.conversation_url)) +
+      Number(Boolean(input.continue_job_id)) +
+      Number(Boolean(input.continue_last));
+    if (modeCount > 1) {
       throw new McpToolError(
-        "QUEUE_FULL",
-        `Job queue is full (${inFlightCount}/${this.config.limits.maxQueueSize}).`,
-        { hint: "Wait for an existing job via gemini_result or cancel one with gemini_cancel." }
+        "INVALID_INPUT",
+        "Specify at most one of conversation_url, continue_job_id, or continue_last.",
+        { hint: "Pass only one continuation target per gemini_send call." }
       );
     }
-    this.checkRateLimits();
+    if (input.conversation_url) return { conversationUrl: input.conversation_url };
+    if (input.continue_job_id) {
+      const live = this.liveTasks.get(input.continue_job_id);
+      if (live) {
+        if (!live.meta.conversation_url) {
+          throw new McpToolError(
+            "INVALID_INPUT",
+            `Job "${input.continue_job_id}" does not have a conversation_url yet.`
+          );
+        }
+        return { conversationUrl: live.meta.conversation_url, continuedFromJobId: live.meta.job_id };
+      }
+      const disk = await resolveContinueConversationUrl(this.runsDir, { jobId: input.continue_job_id }, this.logger);
+      return { conversationUrl: disk.conversation_url, continuedFromJobId: disk.job_id };
+    }
+    if (!input.continue_last) return {};
+    const liveWithUrl = Array.from(this.liveTasks.values())
+      .reverse()
+      .find((t) => Boolean(t.meta.conversation_url));
+    if (liveWithUrl?.meta.conversation_url) {
+      return { conversationUrl: liveWithUrl.meta.conversation_url, continuedFromJobId: liveWithUrl.meta.job_id };
+    }
+    const disk = await resolveContinueConversationUrl(this.runsDir, { latest: true }, this.logger);
+    return { conversationUrl: disk.conversation_url, continuedFromJobId: disk.job_id };
+  }
 
+  private async resolveResultJobId(jobId?: string): Promise<string> {
+    if (jobId) return jobId;
+    if (this.activeTask) return this.activeTask.meta.job_id;
+    const liveIds = Array.from(this.liveTasks.keys());
+    if (liveIds.length > 0) return liveIds[liveIds.length - 1];
+    const latestDisk = await getLatestJobId(this.runsDir, this.logger);
+    if (latestDisk) return latestDisk;
+    throw new McpToolError(
+      "JOB_NOT_FOUND",
+      "No recent job found. Pass an explicit job_id or run gemini_send first."
+    );
+  }
+
+  private async createAndQueueTask(params: {
+    input: SendInput;
+    validatedMode: JobMeta["mode_requested"];
+    resolvedTarget: { conversationUrl?: string; continuedFromJobId?: string };
+  }): Promise<ActiveTask> {
+    const { input, validatedMode, resolvedTarget } = params;
     const jobId = generateJobId();
     const artifactDir = path.join(this.runsDir, jobId);
     fs.mkdirSync(artifactDir, { recursive: true });
@@ -276,17 +290,23 @@ export class JobManager {
 
     const enqueuedAtMs = Date.now();
     const nowIso = new Date(enqueuedAtMs).toISOString();
+    const initialWarnings = resolvedTarget.continuedFromJobId
+      ? [
+          ...prepared.warnings,
+          `Continuing conversation thread from job ${resolvedTarget.continuedFromJobId}`,
+        ]
+      : [...prepared.warnings];
     const meta: JobMeta = {
       job_id: jobId,
       status: "queued",
       artifact_dir: artifactDir,
-      ...(input.conversation_url ? { conversation_url: input.conversation_url } : {}),
+      ...(resolvedTarget.conversationUrl ? { conversation_url: resolvedTarget.conversationUrl } : {}),
       intent: input.intent,
       mode_requested: validatedMode,
       upload_summary: prepared.upload_summary,
       files: prepared.files,
       skipped_files: prepared.skipped_files,
-      warnings: [...prepared.warnings],
+      warnings: initialWarnings,
       include_thinking: input.include_thinking,
       created_at: nowIso,
       updated_at: nowIso,
@@ -294,9 +314,7 @@ export class JobManager {
     };
 
     const progress = new JobProgressTracker(jobId, "queued", enqueuedAtMs);
-    for (const warning of prepared.warnings) {
-      progress.warn(warning);
-    }
+    for (const warning of initialWarnings) progress.warn(warning);
 
     await persistJobInitArtifacts({
       artifactDir,
@@ -317,7 +335,7 @@ export class JobManager {
       meta,
       finalPrompt,
       attachedPaths: prepared.attached_paths,
-      conversationUrl: input.conversation_url,
+      conversationUrl: resolvedTarget.conversationUrl,
       reuseCurrent: input.reuse_current,
       force: input.force,
       model: input.model,
@@ -335,13 +353,35 @@ export class JobManager {
     this.liveTasks.set(jobId, task);
     this.queue.push(task);
     this.pumpQueue();
+    return task;
+  }
 
+  async submit(input: SendInput): Promise<JobResult> {
+    const validatedMode = validateRequestedMode({
+      intent: input.intent,
+      mode: input.mode,
+      taskReason: input.task_reason,
+      allowTaskMode: this.config.allowTaskMode,
+    });
+    const resolvedTarget = await this.resolveTargetConversationUrl(input);
+
+    const inFlightCount = (this.activeTask ? 1 : 0) + this.queue.length;
+    if (inFlightCount >= this.config.limits.maxQueueSize) {
+      throw new McpToolError(
+        "QUEUE_FULL",
+        `Job queue is full (${inFlightCount}/${this.config.limits.maxQueueSize}).`,
+        { hint: "Wait for an existing job via gemini_result or cancel one with gemini_cancel." }
+      );
+    }
+    this.checkRateLimits();
+
+    const task = await this.createAndQueueTask({ input, validatedMode, resolvedTarget });
     const waitSec = input.wait_seconds ?? this.config.limits.defaultWaitSeconds;
     if (waitSec <= 0) {
       return this.toJobResult(task);
     }
 
-    const waitResult = await raceWithTimeout(donePromise, waitSec * 1000);
+    const waitResult = await raceWithTimeout(task.donePromise, waitSec * 1000);
     if (waitResult === "timeout") {
       if (task.startedAtMs) {
         task.meta.timing.run_ms = Date.now() - task.startedAtMs;
@@ -525,13 +565,7 @@ export class JobManager {
 
     const publicStatus: JobStatus = meta.status === "running" ? "pending" : meta.status;
     const needsUserAction = resolveNeedsUserAction(meta.error);
-    const includeProgress =
-      Boolean(options?.observeOnly) ||
-      publicStatus === "queued" ||
-      publicStatus === "pending" ||
-      publicStatus === "incomplete";
-
-    const progress = includeProgress
+    const progress = needsProgress(publicStatus, options)
       ? await readProgressFromDisk(artifactDir, meta, needsUserAction, responseMarkdown)
       : undefined;
 
@@ -546,19 +580,20 @@ export class JobManager {
   }
 
   async getResult(
-    jobId: string,
+    jobId?: string,
     waitSeconds = 0,
     options?: { observeOnly?: boolean }
   ): Promise<JobResult> {
-    if (!JOB_ID_PATTERN.test(jobId)) {
-      throw new McpToolError("JOB_NOT_FOUND", `Invalid job_id format: ${jobId}`);
+    const targetJobId = await this.resolveResultJobId(jobId);
+    if (!JOB_ID_PATTERN.test(targetJobId)) {
+      throw new McpToolError("JOB_NOT_FOUND", `Invalid job_id format: ${targetJobId}`);
     }
     const effectiveWaitSeconds = options?.observeOnly ? 0 : waitSeconds;
-    const live = this.liveTasks.get(jobId);
+    const live = this.liveTasks.get(targetJobId);
     if (live) {
       return this.getLiveResult(live, effectiveWaitSeconds, options);
     }
-    return this.getDiskResult(jobId, options);
+    return this.getDiskResult(targetJobId, options);
   }
 
   async cancel(jobId: string): Promise<JobResult> {
