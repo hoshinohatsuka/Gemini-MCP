@@ -2,6 +2,21 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  addLineNumbers,
+  assertAllowedByRoots,
+  BINARY_SKIP_EXTENSIONS,
+  containsNullBytes,
+  inferLanguage,
+  isInsideAllowedRoots,
+  isPathInside,
+  isSensitiveFile,
+  normalizePathForCompare,
+  resolveAllowedRoots,
+  safeFence,
+  toPosixRelative,
+  truncateUtf8ToBytes,
+} from "./file-safety.js";
+import {
   AppConfig,
   FileManifestEntry,
   McpToolError,
@@ -10,251 +25,36 @@ import {
   UploadStrategy,
 } from "./types.js";
 
-const BINARY_SKIP_EXTENSIONS = new Set([
-  ".exe",
-  ".dll",
-  ".so",
-  ".dylib",
-  ".bin",
-  ".obj",
-  ".o",
-  ".a",
-  ".lib",
-  ".zip",
-  ".tar",
-  ".gz",
-  ".tgz",
-  ".7z",
-  ".rar",
-  ".woff",
-  ".woff2",
-  ".ttf",
-  ".otf",
-  ".eot",
-  ".ico",
-  ".mp3",
-  ".wav",
-  ".ogg",
-  ".mp4",
-  ".mov",
-  ".avi",
-  ".mkv",
-  ".webm",
-  ".pyc",
-  ".pyo",
-  ".class",
-  ".jar",
-  ".war",
-  ".asar",
-  ".node",
-]);
-
-const SENSITIVE_ENV_ALLOWLIST = new Set([".env.example", ".env.sample", ".env.template"]);
-
-const SENSITIVE_BINARY_EXTENSIONS = new Set([
-  ".pem",
-  ".key",
-  ".p12",
-  ".pfx",
-  ".jks",
-  ".sqlite",
-  ".sqlite3",
-  ".db",
-]);
-
-const EXT_TO_LANG: Record<string, string> = {
-  ".ts": "ts",
-  ".mts": "ts",
-  ".cts": "ts",
-  ".tsx": "tsx",
-  ".js": "js",
-  ".mjs": "js",
-  ".cjs": "js",
-  ".jsx": "jsx",
-  ".py": "python",
-  ".ps1": "powershell",
-  ".psm1": "powershell",
-  ".cmd": "bat",
-  ".bat": "bat",
-  ".sh": "bash",
-  ".zsh": "bash",
-  ".json": "json",
-  ".jsonc": "jsonc",
-  ".md": "markdown",
-  ".yml": "yaml",
-  ".yaml": "yaml",
-  ".toml": "toml",
-  ".xml": "xml",
-  ".html": "html",
-  ".htm": "html",
-  ".css": "css",
-  ".scss": "scss",
-  ".sql": "sql",
-  ".rs": "rust",
-  ".go": "go",
-  ".java": "java",
-  ".kt": "kotlin",
-  ".cs": "csharp",
-  ".cpp": "cpp",
-  ".cc": "cpp",
-  ".c": "c",
-  ".h": "c",
-  ".hpp": "cpp",
-  ".rb": "ruby",
-  ".php": "php",
-  ".vue": "vue",
-  ".svelte": "svelte",
-};
-
-function normalizePathForCompare(target: string): string {
-  const resolved = path.resolve(target);
-  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
-}
-
-function isPathInside(childPath: string, parentPath: string): boolean {
-  const child = normalizePathForCompare(childPath);
-  const parent = normalizePathForCompare(parentPath);
-  if (child === parent) return true;
-  const parentWithSep = parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`;
-  return child.startsWith(parentWithSep);
-}
-
-function resolveAllowedRoots(allowedRoots: string[]): string[] {
-  return allowedRoots.map((root) =>
-    fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root)
-  );
-}
-
-function isInsideAllowedRoots(realPath: string, resolvedAllowedRoots: string[]): boolean {
-  if (resolvedAllowedRoots.length === 0) return true;
-  return resolvedAllowedRoots.some((resolvedRoot) => isPathInside(realPath, resolvedRoot));
-}
-
-function assertAllowedByRoots(realPath: string, resolvedAllowedRoots: string[]): void {
-  if (!isInsideAllowedRoots(realPath, resolvedAllowedRoots)) {
-    throw new McpToolError(
-      "PATH_OUT_OF_BOUNDS",
-      `Path "${realPath}" is outside configured GEMINI_ALLOWED_ROOTS.`,
-      {
-        hint: "Add the workspace root to GEMINI_ALLOWED_ROOTS or pass files within allowed directories.",
-      }
-    );
-  }
-}
-
-function globToRegExp(glob: string): RegExp {
-  const escaped = glob
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*\*/g, "__DOUBLE_STAR__")
-    .replace(/\*/g, "[^/]*")
-    .replace(/__DOUBLE_STAR__/g, ".*")
-    .replace(/\?/g, "[^/]");
-  return new RegExp(`^${escaped}$`, "i");
-}
-
-export function isSensitiveFile(filePath: string, extraPatterns: string[] = []): boolean {
-  const base = path.basename(filePath).toLowerCase();
-  const ext = path.extname(base);
-  const posixPath = filePath.replace(/\\/g, "/").toLowerCase();
-
-  if ((base === ".env" || base.startsWith(".env.")) && !SENSITIVE_ENV_ALLOWLIST.has(base)) {
-    return true;
-  }
-  if (base === ".npmrc" || base === ".pypirc") {
-    return true;
-  }
-  if (SENSITIVE_BINARY_EXTENSIONS.has(ext)) {
-    return true;
-  }
-  if (/^id_(rsa|ed25519|ecdsa|dsa)(\..*)?$/i.test(base)) {
-    return true;
-  }
-  if (/^(?:.*)?credentials(?:.*)?\.json$/i.test(base)) {
-    return true;
-  }
-  if (/^(?:.*)?secrets?\.json$/i.test(base)) {
-    return true;
-  }
-
-  for (const rawPattern of extraPatterns) {
-    const pattern = rawPattern.trim();
-    if (!pattern) continue;
-    const regex = globToRegExp(pattern);
-    if (regex.test(base) || regex.test(posixPath)) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-function containsNullBytes(buffer: Buffer): boolean {
-  const sampleLen = Math.min(buffer.length, 8192);
-  for (let i = 0; i < sampleLen; i++) {
-    if (buffer[i] === 0) return true;
-  }
-  return false;
-}
-
-function toPosixRelative(absPath: string, baseDir: string): string {
-  const rel = path.relative(baseDir, absPath);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) {
-    return absPath.replace(/\\/g, "/");
-  }
-  return rel.replace(/\\/g, "/");
-}
-
-function safeFence(content: string): string {
-  const matches = content.match(/`{3,}/g) ?? [];
-  const maxLen = matches.reduce((max, m) => Math.max(max, m.length), 2);
-  return "`".repeat(maxLen + 1);
-}
-
-function inferLanguage(filePath: string): string {
-  const base = path.basename(filePath).toLowerCase();
-  if (base === "dockerfile" || base.startsWith("dockerfile.")) return "dockerfile";
-  if (base === "makefile") return "makefile";
-  return EXT_TO_LANG[path.extname(base)] ?? "";
-}
-
-function addLineNumbers(content: string): string {
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const width = String(lines.length).length;
-  return lines.map((line, idx) => `${String(idx + 1).padStart(width, " ")} | ${line}`).join("\n");
-}
-
-function truncateUtf8ToBytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
-  const raw = Buffer.from(text, "utf8");
-  if (raw.length <= maxBytes) {
-    return { text, truncated: false };
-  }
-  const notice = `\n\n[TRUNCATED by Gemini-MCP: original size ${raw.length} bytes exceeded limit ${maxBytes} bytes]\n`;
-  const noticeBytes = Buffer.byteLength(notice, "utf8");
-  let end = Math.max(0, maxBytes - noticeBytes);
-  // Walk back past UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte char.
-  while (end > 0 && (raw[end] & 0xc0) === 0x80) {
-    end -= 1;
-  }
-  if (end === 0 && maxBytes < noticeBytes) {
-    let fallbackEnd = maxBytes;
-    while (fallbackEnd > 0 && (raw[fallbackEnd] & 0xc0) === 0x80) {
-      fallbackEnd -= 1;
-    }
-    return {
-      text: raw.subarray(0, fallbackEnd).toString("utf8"),
-      truncated: true,
-    };
-  }
-  const sliced = raw.subarray(0, end).toString("utf8");
-  return {
-    text: `${sliced}${notice}`,
-    truncated: true,
-  };
-}
+export { isSensitiveFile } from "./file-safety.js";
 
 interface TreeNode {
   children: Map<string, TreeNode>;
   isFile: boolean;
+}
+
+interface CandidateFile {
+  absPath: string;
+  realPath: string;
+  displayPath: string;
+  source: "explicit" | "directory";
+}
+
+interface ProcessedFile {
+  kind: "media" | "text";
+  manifest: FileManifestEntry;
+  textContent?: string;
+}
+
+interface ScanContext {
+  baseDir: string;
+  baseRealPath: string;
+  hasExplicitBaseDir: boolean;
+  resolvedAllowedRoots: string[];
+  skipDirSet: Set<string>;
+  extraSensitivePatterns: string[];
+  candidates: CandidateFile[];
+  seenRealPaths: Set<string>;
+  skippedFiles: SkippedFileEntry[];
 }
 
 function renderAsciiTree(paths: string[]): string {
@@ -288,212 +88,192 @@ function renderAsciiTree(paths: string[]): string {
   return lines.join("\n");
 }
 
-interface CandidateFile {
-  absPath: string;
-  realPath: string;
-  displayPath: string;
-  source: "explicit" | "directory";
+function resolveInputPath(rawPath: string, ctx: ScanContext): { abs: string; real: string } {
+  if (rawPath.includes("\0")) {
+    throw new McpToolError("INVALID_INPUT", `Path contains null byte: ${rawPath}`);
+  }
+  const isRel = !path.isAbsolute(rawPath);
+  const resolved = path.resolve(ctx.baseDir, rawPath);
+  if (ctx.hasExplicitBaseDir && isRel && !isPathInside(resolved, ctx.baseDir)) {
+    throw new McpToolError(
+      "PATH_OUT_OF_BOUNDS",
+      `Relative path "${rawPath}" escapes base_dir "${ctx.baseDir}".`
+    );
+  }
+  if (!fs.existsSync(resolved)) {
+    throw new McpToolError("INVALID_INPUT", `Path does not exist: ${resolved}`);
+  }
+  const real = fs.realpathSync(resolved);
+  assertAllowedByRoots(real, ctx.resolvedAllowedRoots);
+  return { abs: resolved, real };
 }
 
-interface ProcessedFile {
-  kind: "media" | "text";
-  manifest: FileManifestEntry;
-  textContent?: string;
+function canEnterDirectory(entryAbs: string, entryReal: string, ctx: ScanContext): boolean {
+  if (!isInsideAllowedRoots(entryReal, ctx.resolvedAllowedRoots)) {
+    ctx.skippedFiles.push({
+      path: toPosixRelative(entryAbs, ctx.baseDir),
+      reason: "skipped_out_of_bounds",
+    });
+    return false;
+  }
+  if (ctx.hasExplicitBaseDir && !isPathInside(entryReal, ctx.baseRealPath)) {
+    ctx.skippedFiles.push({
+      path: toPosixRelative(entryAbs, ctx.baseDir),
+      reason: "skipped_out_of_bounds",
+    });
+    return false;
+  }
+  return true;
 }
 
-export function prepareUploads(options: {
-  files?: string[];
-  directories?: string[];
-  baseDir?: string;
-  strategy: UploadStrategy;
-  includeLineNumbers: boolean;
-  truncateLargeFiles: boolean;
-  artifactDir: string;
-  config: AppConfig;
-  extraBudgetBytes?: number;
-}): PreparedUpload {
-  const rawFiles = options.files ?? [];
-  const rawDirs = options.directories ?? [];
-  const baseDir = path.resolve(options.baseDir ?? process.cwd());
-  const hasExplicitBaseDir = Boolean(options.baseDir);
-  const baseRealPath = fs.existsSync(baseDir) ? fs.realpathSync(baseDir) : baseDir;
-  const resolvedAllowedRoots = resolveAllowedRoots(options.config.allowedRoots);
-  const skipDirSet = new Set(options.config.upload.skipDirectories.map((d) => d.toLowerCase()));
-  const mediaExtSet = new Set(options.config.upload.nativeMediaExtensions.map((e) => e.toLowerCase()));
-  const friendlyTextExtSet = new Set(
-    options.config.upload.nativeFriendlyTextExtensions.map((e) => e.toLowerCase())
-  );
-
-  const candidates: CandidateFile[] = [];
-  const seenRealPaths = new Set<string>();
-  const skippedFiles: SkippedFileEntry[] = [];
-  const warnings: string[] = [];
-
-  const resolveInputPath = (rawPath: string): { abs: string; real: string } => {
-    if (rawPath.includes("\0")) {
-      throw new McpToolError("INVALID_INPUT", `Path contains null byte: ${rawPath}`);
+function handleDirectoryEntry(
+  entry: fs.Dirent,
+  currentAbs: string,
+  visitedDirs: Set<string>,
+  ctx: ScanContext
+): void {
+  const entryAbs = path.join(currentAbs, entry.name);
+  if (entry.isDirectory()) {
+    if (ctx.skipDirSet.has(entry.name.toLowerCase())) return;
+    let entryReal: string;
+    try {
+      entryReal = fs.realpathSync(entryAbs);
+    } catch {
+      ctx.skippedFiles.push({
+        path: toPosixRelative(entryAbs, ctx.baseDir),
+        reason: "skipped_unreadable",
+      });
+      return;
     }
-    const isRel = !path.isAbsolute(rawPath);
-    const resolved = path.resolve(baseDir, rawPath);
-    if (hasExplicitBaseDir && isRel && !isPathInside(resolved, baseDir)) {
-      throw new McpToolError(
-        "PATH_OUT_OF_BOUNDS",
-        `Relative path "${rawPath}" escapes base_dir "${baseDir}".`
-      );
+    if (canEnterDirectory(entryAbs, entryReal, ctx)) {
+      walkDirectory(entryAbs, entryReal, visitedDirs, ctx);
     }
-    if (!fs.existsSync(resolved)) {
-      throw new McpToolError("INVALID_INPUT", `Path does not exist: ${resolved}`);
-    }
-    const real = fs.realpathSync(resolved);
-    assertAllowedByRoots(real, resolvedAllowedRoots);
-    return { abs: resolved, real };
-  };
+    return;
+  }
 
+  let entryReal: string;
+  let entryStat: fs.Stats;
+  try {
+    entryReal = fs.realpathSync(entryAbs);
+    entryStat = fs.statSync(entryReal);
+  } catch {
+    ctx.skippedFiles.push({
+      path: toPosixRelative(entryAbs, ctx.baseDir),
+      reason: "skipped_unreadable",
+    });
+    return;
+  }
+
+  if (entryStat.isDirectory()) {
+    if (ctx.skipDirSet.has(entry.name.toLowerCase())) return;
+    if (canEnterDirectory(entryAbs, entryReal, ctx)) {
+      walkDirectory(entryAbs, entryReal, visitedDirs, ctx);
+    }
+    return;
+  }
+  if (!entryStat.isFile()) return;
+
+  const display = toPosixRelative(entryAbs, ctx.baseDir);
+  if (!isInsideAllowedRoots(entryReal, ctx.resolvedAllowedRoots)) {
+    ctx.skippedFiles.push({ path: display, reason: "skipped_out_of_bounds" });
+    return;
+  }
+  if (isSensitiveFile(entryAbs, ctx.extraSensitivePatterns)) {
+    ctx.skippedFiles.push({ path: display, reason: "skipped_sensitive" });
+    return;
+  }
+
+  const normReal = normalizePathForCompare(entryReal);
+  if (ctx.seenRealPaths.has(normReal)) return;
+  ctx.seenRealPaths.add(normReal);
+  ctx.candidates.push({
+    absPath: entryAbs,
+    realPath: entryReal,
+    displayPath: display,
+    source: "directory",
+  });
+}
+
+function walkDirectory(
+  currentAbs: string,
+  currentReal: string,
+  visitedDirs: Set<string>,
+  ctx: ScanContext
+): void {
+  const normDir = normalizePathForCompare(currentReal);
+  if (visitedDirs.has(normDir)) return;
+  visitedDirs.add(normDir);
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs
+      .readdirSync(currentAbs, { withFileTypes: true })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  } catch {
+    ctx.skippedFiles.push({
+      path: toPosixRelative(currentAbs, ctx.baseDir),
+      reason: "skipped_unreadable",
+    });
+    return;
+  }
+
+  for (const entry of entries) {
+    handleDirectoryEntry(entry, currentAbs, visitedDirs, ctx);
+  }
+}
+
+function collectCandidateFiles(
+  rawFiles: string[],
+  rawDirs: string[],
+  ctx: ScanContext
+): void {
   for (const rawFile of rawFiles) {
-    const { abs, real } = resolveInputPath(rawFile);
+    const { abs, real } = resolveInputPath(rawFile, ctx);
     const stat = fs.statSync(real);
     if (!stat.isFile()) {
       throw new McpToolError("INVALID_INPUT", `Expected regular file, got non-file: ${abs}`);
     }
-    if (isSensitiveFile(abs, options.config.upload.extraSensitivePatterns)) {
+    if (isSensitiveFile(abs, ctx.extraSensitivePatterns)) {
       throw new McpToolError(
         "SENSITIVE_FILE_BLOCKED",
         `Refusing to upload sensitive file: ${abs}`,
-        {
-          hint: "Remove sensitive credential/key/.env files from the files list.",
-        }
+        { hint: "Remove sensitive credential/key/.env files from the files list." }
       );
     }
     const normReal = normalizePathForCompare(real);
-    if (seenRealPaths.has(normReal)) continue;
-    seenRealPaths.add(normReal);
-    candidates.push({
+    if (ctx.seenRealPaths.has(normReal)) continue;
+    ctx.seenRealPaths.add(normReal);
+    ctx.candidates.push({
       absPath: abs,
       realPath: real,
-      displayPath: toPosixRelative(abs, baseDir),
+      displayPath: toPosixRelative(abs, ctx.baseDir),
       source: "explicit",
     });
   }
 
   for (const rawDir of rawDirs) {
-    const { abs, real } = resolveInputPath(rawDir);
+    const { abs, real } = resolveInputPath(rawDir, ctx);
     const dirStat = fs.statSync(real);
     if (!dirStat.isDirectory()) {
       throw new McpToolError("INVALID_INPUT", `Expected directory, got non-directory: ${abs}`);
     }
-
-    const visitedDirs = new Set<string>();
-    const walkDir = (currentAbs: string, currentReal: string) => {
-      const normDir = normalizePathForCompare(currentReal);
-      if (visitedDirs.has(normDir)) return;
-      visitedDirs.add(normDir);
-
-      let entries: fs.Dirent[];
-      try {
-        entries = fs.readdirSync(currentAbs, { withFileTypes: true }).sort((a, b) =>
-          a.name.localeCompare(b.name)
-        );
-      } catch {
-        skippedFiles.push({ path: toPosixRelative(currentAbs, baseDir), reason: "skipped_unreadable" });
-        return;
-      }
-
-      for (const entry of entries) {
-        const entryAbs = path.join(currentAbs, entry.name);
-        if (entry.isDirectory()) {
-          if (skipDirSet.has(entry.name.toLowerCase())) continue;
-          let entryReal: string;
-          try {
-            entryReal = fs.realpathSync(entryAbs);
-          } catch {
-            skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_unreadable" });
-            continue;
-          }
-          if (!isInsideAllowedRoots(entryReal, resolvedAllowedRoots)) {
-            skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_out_of_bounds" });
-            continue;
-          }
-          if (hasExplicitBaseDir && !isPathInside(entryReal, baseRealPath)) {
-            skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_out_of_bounds" });
-            continue;
-          }
-          walkDir(entryAbs, entryReal);
-          continue;
-        }
-
-        let entryReal: string;
-        let entryStat: fs.Stats;
-        try {
-          entryReal = fs.realpathSync(entryAbs);
-          entryStat = fs.statSync(entryReal);
-        } catch {
-          skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_unreadable" });
-          continue;
-        }
-
-        if (entryStat.isDirectory()) {
-          if (skipDirSet.has(entry.name.toLowerCase())) continue;
-          if (!isInsideAllowedRoots(entryReal, resolvedAllowedRoots)) {
-            skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_out_of_bounds" });
-            continue;
-          }
-          if (hasExplicitBaseDir && !isPathInside(entryReal, baseRealPath)) {
-            skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_out_of_bounds" });
-            continue;
-          }
-          walkDir(entryAbs, entryReal);
-          continue;
-        }
-
-        if (!entryStat.isFile()) continue;
-
-        const display = toPosixRelative(entryAbs, baseDir);
-        if (!isInsideAllowedRoots(entryReal, resolvedAllowedRoots)) {
-          skippedFiles.push({ path: display, reason: "skipped_out_of_bounds" });
-          continue;
-        }
-
-        if (isSensitiveFile(entryAbs, options.config.upload.extraSensitivePatterns)) {
-          skippedFiles.push({ path: display, reason: "skipped_sensitive" });
-          continue;
-        }
-
-        const normReal = normalizePathForCompare(entryReal);
-        if (seenRealPaths.has(normReal)) continue;
-        seenRealPaths.add(normReal);
-        candidates.push({
-          absPath: entryAbs,
-          realPath: entryReal,
-          displayPath: display,
-          source: "directory",
-        });
-      }
-    };
-
-    walkDir(abs, real);
+    walkDirectory(abs, real, new Set<string>(), ctx);
   }
+}
 
-  if (candidates.length === 0) {
-    return {
-      files: [],
-      skipped_files: skippedFiles,
-      warnings,
-      upload_summary: {
-        strategy_used: "none",
-        attached_paths: [],
-        source_file_count: 0,
-        total_bytes: 0,
-        deduplicated_count: 0,
-      },
-      attached_paths: [],
-    };
-  }
-
+function processCandidateFiles(params: {
+  candidates: CandidateFile[];
+  mediaExtSet: Set<string>;
+  truncateLargeFiles: boolean;
+  maxSingleTextFileBytes: number;
+  skippedFiles: SkippedFileEntry[];
+  warnings: string[];
+}): { processed: ProcessedFile[]; deduplicatedCount: number } {
   const processed: ProcessedFile[] = [];
   const seenHashes = new Map<string, string>();
   let deduplicatedCount = 0;
 
-  for (const cand of candidates) {
+  for (const cand of params.candidates) {
     const ext = path.extname(cand.absPath).toLowerCase();
     const rawBuffer = fs.readFileSync(cand.realPath);
     const sha256 = crypto.createHash("sha256").update(rawBuffer).digest("hex");
@@ -501,14 +281,14 @@ export function prepareUploads(options: {
     const existingPath = seenHashes.get(sha256);
     if (existingPath) {
       deduplicatedCount += 1;
-      skippedFiles.push({
+      params.skippedFiles.push({
         path: cand.displayPath,
         reason: `duplicate_of:${existingPath}`,
       });
       continue;
     }
 
-    if (mediaExtSet.has(ext)) {
+    if (params.mediaExtSet.has(ext)) {
       seenHashes.set(sha256, cand.displayPath);
       processed.push({
         kind: "media",
@@ -533,7 +313,7 @@ export function prepareUploads(options: {
           }
         );
       }
-      skippedFiles.push({ path: cand.displayPath, reason: "skipped_binary" });
+      params.skippedFiles.push({ path: cand.displayPath, reason: "skipped_binary" });
       continue;
     }
 
@@ -542,23 +322,18 @@ export function prepareUploads(options: {
     let effectiveBytes = rawBuffer.length;
     let truncated = false;
 
-    if (
-      options.truncateLargeFiles &&
-      effectiveBytes > options.config.limits.maxSingleTextFileBytes
-    ) {
-      const cut = truncateUtf8ToBytes(
-        textContent,
-        options.config.limits.maxSingleTextFileBytes
-      );
+    if (params.truncateLargeFiles && effectiveBytes > params.maxSingleTextFileBytes) {
+      const cut = truncateUtf8ToBytes(textContent, params.maxSingleTextFileBytes);
       textContent = cut.text;
       effectiveBytes = Buffer.byteLength(textContent, "utf8");
       truncated = true;
-      warnings.push(
+      params.warnings.push(
         `Truncated oversized file "${cand.displayPath}" from ${rawBuffer.length} to ${effectiveBytes} bytes.`
       );
     }
 
-    const lines = textContent.length === 0 ? 0 : textContent.replace(/\r\n/g, "\n").split("\n").length;
+    const lines =
+      textContent.length === 0 ? 0 : textContent.replace(/\r\n/g, "\n").split("\n").length;
     processed.push({
       kind: "text",
       textContent,
@@ -574,14 +349,20 @@ export function prepareUploads(options: {
     });
   }
 
-  const limits = options.config.limits;
+  return { processed, deduplicatedCount };
+}
+
+function assertUploadBudgets(
+  processed: ProcessedFile[],
+  config: AppConfig,
+  extraBudgetBytes: number
+): number {
+  const limits = config.limits;
   if (processed.length > limits.maxTotalFiles) {
     throw new McpToolError(
       "FILES_TOO_LARGE",
       `Selected ${processed.length} files, exceeding maxTotalFiles limit (${limits.maxTotalFiles}).`,
-      {
-        hint: "Narrow down files/directories to the most relevant subset.",
-      }
+      { hint: "Narrow down files/directories to the most relevant subset." }
     );
   }
 
@@ -590,7 +371,7 @@ export function prepareUploads(options: {
     .sort((a, b) => b.manifest.bytes - a.manifest.bytes);
 
   const totalFileBytes = processed.reduce((sum, f) => sum + f.manifest.bytes, 0);
-  const totalBytesWithExtra = totalFileBytes + (options.extraBudgetBytes ?? 0);
+  const totalBytesWithExtra = totalFileBytes + extraBudgetBytes;
 
   if (oversizedSingle.length > 0 || totalBytesWithExtra > limits.maxTotalBytes) {
     const largest = processed
@@ -617,20 +398,30 @@ export function prepareUploads(options: {
     });
   }
 
-  const mediaFiles = processed.filter((f) => f.kind === "media");
-  const textFiles = processed.filter((f) => f.kind === "text");
+  return totalFileBytes;
+}
+
+function shouldUseBundle(
+  strategy: UploadStrategy,
+  processedCount: number,
+  textFiles: ProcessedFile[],
+  config: AppConfig
+): boolean {
+  const friendlyTextExtSet = new Set(
+    config.upload.nativeFriendlyTextExtensions.map((e) => e.toLowerCase())
+  );
   const allTextFriendly = textFiles.every((f) =>
     friendlyTextExtSet.has(path.extname(f.manifest.path).toLowerCase())
   );
 
-  let shouldBundle = false;
-  if (options.strategy === "bundle") {
-    shouldBundle = textFiles.length > 0;
-  } else if (options.strategy === "attach") {
-    if (processed.length > limits.maxNativeFiles) {
+  if (strategy === "bundle") {
+    return textFiles.length > 0;
+  }
+  if (strategy === "attach") {
+    if (processedCount > config.limits.maxNativeFiles) {
       throw new McpToolError(
         "FILES_TOO_LARGE",
-        `upload_strategy="attach" cannot attach ${processed.length} files natively (maxNativeFiles=${limits.maxNativeFiles}).`,
+        `upload_strategy="attach" cannot attach ${processedCount} files natively (maxNativeFiles=${config.limits.maxNativeFiles}).`,
         { hint: 'Use upload_strategy="auto" or "bundle".' }
       );
     }
@@ -644,34 +435,21 @@ export function prepareUploads(options: {
         { hint: 'Use upload_strategy="auto" or "bundle".' }
       );
     }
-    shouldBundle = false;
-  } else {
-    shouldBundle =
-      textFiles.length > 0 &&
-      (processed.length > limits.maxNativeFiles || !allTextFriendly);
+    return false;
   }
+  return (
+    textFiles.length > 0 &&
+    (processedCount > config.limits.maxNativeFiles || !allTextFriendly)
+  );
+}
 
-  const mediaPaths = mediaFiles.map((m) => m.manifest.absolute_path);
-
-  if (!shouldBundle) {
-    const attached = [...mediaPaths, ...textFiles.map((t) => t.manifest.absolute_path)];
-    return {
-      files: processed.map((p) => p.manifest),
-      skipped_files: skippedFiles,
-      warnings,
-      upload_summary: {
-        strategy_used: attached.length === 0 ? "none" : "attach",
-        attached_paths: attached,
-        source_file_count: processed.length,
-        total_bytes: totalFileBytes,
-        deduplicated_count: deduplicatedCount,
-      },
-      attached_paths: attached,
-    };
-  }
-
-  // Build structured Markdown context bundle(s) inside artifactDir.
-  fs.mkdirSync(options.artifactDir, { recursive: true });
+function writeContextBundles(
+  textFiles: ProcessedFile[],
+  artifactDir: string,
+  includeLineNumbers: boolean,
+  maxBundleBytes: number
+): string[] {
+  fs.mkdirSync(artifactDir, { recursive: true });
   for (const t of textFiles) {
     t.manifest.delivery = "bundled";
   }
@@ -684,14 +462,14 @@ export function prepareUploads(options: {
   const headerSection =
     `# Context Bundle\n\n` +
     `- Files bundled: ${textFiles.length}\n` +
-    `- Line numbers included: ${options.includeLineNumbers ? "yes" : "no"}\n\n` +
+    `- Line numbers included: ${includeLineNumbers ? "yes" : "no"}\n\n` +
     `## Directory Tree\n\n\`\`\`text\n${treeText}\n\`\`\`\n\n` +
     `## File Manifest\n\n| Path | Lines | Bytes | SHA-256 (12) |\n| :--- | ---: | ---: | :--- |\n${manifestRows.join("\n")}\n\n` +
     `## File Contents\n\n`;
 
   const fileBlocks = textFiles.map((t) => {
     const rawBody = t.textContent ?? "";
-    const formatted = options.includeLineNumbers ? addLineNumbers(rawBody) : rawBody;
+    const formatted = includeLineNumbers ? addLineNumbers(rawBody) : rawBody;
     const fence = safeFence(formatted);
     const lang = inferLanguage(t.manifest.path);
     return (
@@ -700,13 +478,17 @@ export function prepareUploads(options: {
     );
   });
 
-  const maxChunkBytes = Math.max(65536, limits.maxBundleBytes);
+  const maxChunkBytes = Math.max(65536, maxBundleBytes);
   const chunks: string[] = [];
   let currentChunk = headerSection;
 
   for (const block of fileBlocks) {
     const nextSize = Buffer.byteLength(currentChunk, "utf8") + Buffer.byteLength(block, "utf8");
-    if (nextSize > maxChunkBytes && currentChunk !== headerSection && currentChunk.trim().length > 0) {
+    if (
+      nextSize > maxChunkBytes &&
+      currentChunk !== headerSection &&
+      currentChunk.trim().length > 0
+    ) {
       chunks.push(currentChunk);
       currentChunk = `# Context Bundle (Continued)\n\n${block}`;
     } else {
@@ -717,26 +499,112 @@ export function prepareUploads(options: {
     chunks.push(currentChunk);
   }
 
-  const bundlePaths: string[] = [];
-  chunks.forEach((chunkText, idx) => {
+  return chunks.map((chunkText, idx) => {
     const filename = chunks.length === 1 ? "context-bundle.md" : `context-bundle-${idx + 1}.md`;
-    const outPath = path.join(options.artifactDir, filename);
+    const outPath = path.join(artifactDir, filename);
     fs.writeFileSync(outPath, chunkText, "utf8");
-    bundlePaths.push(outPath);
+    return outPath;
+  });
+}
+
+export function prepareUploads(options: {
+  files?: string[];
+  directories?: string[];
+  baseDir?: string;
+  strategy: UploadStrategy;
+  includeLineNumbers: boolean;
+  truncateLargeFiles: boolean;
+  artifactDir: string;
+  config: AppConfig;
+  extraBudgetBytes?: number;
+}): PreparedUpload {
+  const baseDir = path.resolve(options.baseDir ?? process.cwd());
+  const ctx: ScanContext = {
+    baseDir,
+    baseRealPath: fs.existsSync(baseDir) ? fs.realpathSync(baseDir) : baseDir,
+    hasExplicitBaseDir: Boolean(options.baseDir),
+    resolvedAllowedRoots: resolveAllowedRoots(options.config.allowedRoots),
+    skipDirSet: new Set(options.config.upload.skipDirectories.map((d) => d.toLowerCase())),
+    extraSensitivePatterns: options.config.upload.extraSensitivePatterns,
+    candidates: [],
+    seenRealPaths: new Set<string>(),
+    skippedFiles: [],
+  };
+  const warnings: string[] = [];
+
+  collectCandidateFiles(options.files ?? [], options.directories ?? [], ctx);
+  if (ctx.candidates.length === 0) {
+    return {
+      files: [],
+      skipped_files: ctx.skippedFiles,
+      warnings,
+      upload_summary: {
+        strategy_used: "none",
+        attached_paths: [],
+        source_file_count: 0,
+        total_bytes: 0,
+        deduplicated_count: 0,
+      },
+      attached_paths: [],
+    };
+  }
+
+  const mediaExtSet = new Set(
+    options.config.upload.nativeMediaExtensions.map((e) => e.toLowerCase())
+  );
+  const { processed, deduplicatedCount } = processCandidateFiles({
+    candidates: ctx.candidates,
+    mediaExtSet,
+    truncateLargeFiles: options.truncateLargeFiles,
+    maxSingleTextFileBytes: options.config.limits.maxSingleTextFileBytes,
+    skippedFiles: ctx.skippedFiles,
+    warnings,
   });
 
+  const totalFileBytes = assertUploadBudgets(
+    processed,
+    options.config,
+    options.extraBudgetBytes ?? 0
+  );
+  const mediaFiles = processed.filter((f) => f.kind === "media");
+  const textFiles = processed.filter((f) => f.kind === "text");
+  const mediaPaths = mediaFiles.map((m) => m.manifest.absolute_path);
+
+  if (!shouldUseBundle(options.strategy, processed.length, textFiles, options.config)) {
+    const attached = [...mediaPaths, ...textFiles.map((t) => t.manifest.absolute_path)];
+    return {
+      files: processed.map((p) => p.manifest),
+      skipped_files: ctx.skippedFiles,
+      warnings,
+      upload_summary: {
+        strategy_used: attached.length === 0 ? "none" : "attach",
+        attached_paths: attached,
+        source_file_count: processed.length,
+        total_bytes: totalFileBytes,
+        deduplicated_count: deduplicatedCount,
+      },
+      attached_paths: attached,
+    };
+  }
+
+  const bundlePaths = writeContextBundles(
+    textFiles,
+    options.artifactDir,
+    options.includeLineNumbers,
+    options.config.limits.maxBundleBytes
+  );
   const attached = [...mediaPaths, ...bundlePaths];
-  if (attached.length > limits.maxNativeFiles) {
+  if (attached.length > options.config.limits.maxNativeFiles) {
     throw new McpToolError(
       "FILES_TOO_LARGE",
-      `Combined media (${mediaPaths.length}) + context bundles (${bundlePaths.length}) exceeds maxNativeFiles (${limits.maxNativeFiles}).`,
+      `Combined media (${mediaPaths.length}) + context bundles (${bundlePaths.length}) exceeds maxNativeFiles (${options.config.limits.maxNativeFiles}).`,
       { hint: "Reduce number of images/PDFs or text volume." }
     );
   }
 
   return {
     files: processed.map((p) => p.manifest),
-    skipped_files: skippedFiles,
+    skipped_files: ctx.skippedFiles,
     warnings,
     upload_summary: {
       strategy_used: mediaPaths.length > 0 ? "mixed" : "bundle",

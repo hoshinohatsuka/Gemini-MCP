@@ -50,6 +50,26 @@ export function ensureRuntimeDirs(homeDir: string): {
   return { runsDir, logsDir, probeDir };
 }
 
+function parseAllowTaskMode(
+  mergedValue: unknown,
+  overrideEnv: NodeJS.ProcessEnv
+): boolean {
+  const envAllowTask = overrideEnv.GEMINI_ALLOW_TASK_MODE?.trim().toLowerCase();
+  if (envAllowTask === "false" || envAllowTask === "0") return false;
+  if (envAllowTask === "true" || envAllowTask === "1") return true;
+  return Boolean(mergedValue ?? true);
+}
+
+function parseAllowedRoots(raw: string | undefined): string[] {
+  const trimmed = raw?.trim() ?? "";
+  if (!trimmed) return [];
+  return trimmed
+    .split(path.delimiter)
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => path.resolve(s));
+}
+
 export function loadConfig(overrideEnv: NodeJS.ProcessEnv = process.env): AppConfig {
   const defaultConfigPath = resolveDefaultConfigPath();
   const rawDefault = JSON.parse(fs.readFileSync(defaultConfigPath, "utf8")) as Record<string, unknown>;
@@ -75,31 +95,15 @@ export function loadConfig(overrideEnv: NodeJS.ProcessEnv = process.env): AppCon
     overrideEnv.GEMINI_CHROME_PROFILE?.trim() ||
       path.join(overrideEnv.LOCALAPPDATA ?? os.homedir(), "Gemini-MCP", "chrome-profile")
   );
-  const allowedRootsRaw = overrideEnv.GEMINI_ALLOWED_ROOTS?.trim() ?? "";
-  const allowedRoots = allowedRootsRaw
-    ? allowedRootsRaw
-        .split(path.delimiter)
-        .map((s) => s.trim())
-        .filter(Boolean)
-        .map((s) => path.resolve(s))
-    : [];
-
-  let allowTaskMode = Boolean(merged.allowTaskMode ?? true);
-  const envAllowTask = overrideEnv.GEMINI_ALLOW_TASK_MODE?.trim().toLowerCase();
-  if (envAllowTask === "false" || envAllowTask === "0") {
-    allowTaskMode = false;
-  } else if (envAllowTask === "true" || envAllowTask === "1") {
-    allowTaskMode = true;
-  }
 
   return {
     cdpUrl: overrideEnv.GEMINI_CDP_URL?.trim() || String(merged.cdpUrl ?? "http://127.0.0.1:9222"),
     baseUrl:
       overrideEnv.GEMINI_BASE_URL?.trim() || String(merged.baseUrl ?? "https://gemini.google.com/app"),
-    allowTaskMode,
+    allowTaskMode: parseAllowTaskMode(merged.allowTaskMode, overrideEnv),
     homeDir,
     chromeProfileDir,
-    allowedRoots,
+    allowedRoots: parseAllowedRoots(overrideEnv.GEMINI_ALLOWED_ROOTS),
     configSource,
     limits: merged.limits as AppConfig["limits"],
     upload: merged.upload as AppConfig["upload"],

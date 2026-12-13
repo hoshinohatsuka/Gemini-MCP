@@ -25,23 +25,26 @@ function stripCopyButtonNoise(text: string): string {
     .replace(/\r?\n(?:copy\s*code|复制代码)\s*$/i, "");
 }
 
+function readClassLanguage(container: HtmlElementLike, codeEl: HtmlElementLike | null): string {
+  const attrs = [
+    container.getAttribute?.("class"),
+    codeEl?.getAttribute?.("class"),
+    container.getAttribute?.("data-language"),
+    codeEl?.getAttribute?.("data-language"),
+  ];
+  const classNames = attrs.filter(Boolean).join(" ");
+  const langMatch = classNames.match(/\b(?:language|lang)-([a-zA-Z0-9_+#.-]+)/i);
+  return langMatch?.[1] ? langMatch[1].toLowerCase() : "";
+}
+
 function detectCodeLanguage(container: HtmlElementLike): string {
   const codeEl =
     container.nodeName?.toUpperCase() === "CODE"
       ? container
       : container.querySelector?.("code") ?? null;
 
-  const classNames = [
-    container.getAttribute?.("class") ?? "",
-    codeEl?.getAttribute?.("class") ?? "",
-    container.getAttribute?.("data-language") ?? "",
-    codeEl?.getAttribute?.("data-language") ?? "",
-  ].join(" ");
-
-  const langMatch = classNames.match(/\b(?:language|lang)-([a-zA-Z0-9_+#.-]+)/i);
-  if (langMatch?.[1]) {
-    return langMatch[1].toLowerCase();
-  }
+  const fromAttr = readClassLanguage(container, codeEl);
+  if (fromAttr) return fromAttr;
 
   const headerLabel = container.querySelector?.(
     ".code-block-decoration span, .code-block-header span, [class*='header'] span"

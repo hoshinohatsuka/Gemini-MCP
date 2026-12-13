@@ -7,6 +7,13 @@ import { ensureChromeRunning, openDailyBrowserWindow } from "./launcher.js";
 import { buildRecoveryHint } from "./observation.js";
 import { AppConfig, Logger, toJobError } from "./types.js";
 
+export interface ToolDeps {
+  config: AppConfig;
+  driver: BrowserDriver;
+  jobs: JobManager;
+  logger: Logger;
+}
+
 function jsonResult(payload: unknown, isError = false) {
   return {
     ...(isError ? { isError: true } : {}),
@@ -39,15 +46,7 @@ function makeProbeDir(homeDir: string): string {
   return path.join(homeDir, "probe", stamp);
 }
 
-export function registerTools(
-  server: McpServer,
-  deps: {
-    config: AppConfig;
-    driver: BrowserDriver;
-    jobs: JobManager;
-    logger: Logger;
-  }
-): void {
+function registerStatusTool(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     "gemini_status",
     {
@@ -68,7 +67,9 @@ export function registerTools(
       }
     }
   );
+}
 
+function registerOpenTool(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     "gemini_open",
     {
@@ -133,7 +134,9 @@ export function registerTools(
       }
     }
   );
+}
 
+function registerSendTool(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     "gemini_send",
     {
@@ -235,7 +238,9 @@ export function registerTools(
       }
     }
   );
+}
 
+function registerResultTool(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     "gemini_result",
     {
@@ -268,7 +273,9 @@ export function registerTools(
       }
     }
   );
+}
 
+function registerCancelTool(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     "gemini_cancel",
     {
@@ -287,7 +294,9 @@ export function registerTools(
       }
     }
   );
+}
 
+function registerInspectTool(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     "gemini_inspect_ui",
     {
@@ -305,4 +314,13 @@ export function registerTools(
       }
     }
   );
+}
+
+export function registerTools(server: McpServer, deps: ToolDeps): void {
+  registerStatusTool(server, deps);
+  registerOpenTool(server, deps);
+  registerSendTool(server, deps);
+  registerResultTool(server, deps);
+  registerCancelTool(server, deps);
+  registerInspectTool(server, deps);
 }

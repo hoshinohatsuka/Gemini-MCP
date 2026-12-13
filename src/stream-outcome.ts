@@ -140,6 +140,81 @@ export class StreamOutcome {
     return this.confirmedComplete;
   }
 
+  private finalizeCanceled(finalSample?: { markdown?: string }): StreamVerdict {
+    this.recordWarning("Generation stopped by gemini_cancel.");
+    const sampleMd = finalSample?.markdown?.trim() ? finalSample.markdown : "";
+    const best = sampleMd || this.getLatestMarkdown();
+    return {
+      kind: "canceled",
+      ...(best ? { responseMarkdown: best } : {}),
+      warnings: [...this.warnings],
+    };
+  }
+
+  private finalizeAuthOrBanner(): StreamVerdict | null {
+    if (this.authGate === "human_verification_required") {
+      return {
+        kind: "error",
+        code: "HUMAN_VERIFICATION_REQUIRED",
+        message: "Human verification interrupted response generation.",
+        hint: "Complete verification manually in the visible Chrome window, then check gemini_status.",
+        warnings: [...this.warnings],
+      };
+    }
+    if (this.authGate === "login_required") {
+      return {
+        kind: "error",
+        code: "LOGIN_REQUIRED",
+        message: "Google sign-in expired or redirected to login during response generation.",
+        hint: "Sign in manually in the visible Chrome window, then retry or check conversation_url via gemini_result.",
+        warnings: [...this.warnings],
+      };
+    }
+    if (this.bannerError) {
+      return {
+        kind: "error",
+        code:
+          this.bannerError.kind === "rate_limit" ? "RATE_LIMITED_REMOTE" : "GENERATION_ERROR",
+        message: `Gemini Web reported an error: ${this.bannerError.text}`,
+        artifactLabel: "banner-error",
+        warnings: [...this.warnings],
+      };
+    }
+    return null;
+  }
+
+  private finalizeHardTimeout(finalSample?: { markdown?: string }): StreamVerdict {
+    if (this.confirmedComplete && this.finalMarkdown?.trim()) {
+      return {
+        kind: "done",
+        responseMarkdown: this.finalMarkdown,
+        warnings: [
+          ...this.warnings,
+          "Completed response rescued at responseTimeoutSeconds boundary.",
+        ],
+      };
+    }
+    const sampleMd = finalSample?.markdown?.trim() ? finalSample.markdown : "";
+    const best = sampleMd || this.lastMarkdown;
+    if (best.trim()) {
+      return {
+        kind: "incomplete",
+        responseMarkdown: best,
+        warnings: [
+          ...this.warnings,
+          `Response did not finish within ${this.config.responseTimeoutSeconds}s; returning partial text.`,
+        ],
+      };
+    }
+    return {
+      kind: "error",
+      code: "EXTRACTION_FAILED",
+      message: `Timed out after ${this.config.responseTimeoutSeconds}s with no extractable response.`,
+      artifactLabel: "extraction-empty",
+      warnings: [...this.warnings],
+    };
+  }
+
   finalize(
     reason: StreamFinalizeReason,
     finalSample?: { markdown?: string; isStreaming?: boolean; nowMs?: number }
@@ -160,77 +235,14 @@ export class StreamOutcome {
     }
 
     if (this.canceled || reason === "canceled") {
-      this.recordWarning("Generation stopped by gemini_cancel.");
-      const best =
-        (finalSample?.markdown?.trim() ? finalSample.markdown : "") || this.getLatestMarkdown();
-      return {
-        kind: "canceled",
-        ...(best ? { responseMarkdown: best } : {}),
-        warnings: [...this.warnings],
-      };
+      return this.finalizeCanceled(finalSample);
     }
 
-    if (this.authGate === "human_verification_required") {
-      return {
-        kind: "error",
-        code: "HUMAN_VERIFICATION_REQUIRED",
-        message: "Human verification interrupted response generation.",
-        hint: "Complete verification manually in the visible Chrome window, then check gemini_status.",
-        warnings: [...this.warnings],
-      };
-    }
-
-    if (this.authGate === "login_required") {
-      return {
-        kind: "error",
-        code: "LOGIN_REQUIRED",
-        message: "Google sign-in expired or redirected to login during response generation.",
-        hint: "Sign in manually in the visible Chrome window, then retry or check conversation_url via gemini_result.",
-        warnings: [...this.warnings],
-      };
-    }
-
-    if (this.bannerError) {
-      return {
-        kind: "error",
-        code:
-          this.bannerError.kind === "rate_limit" ? "RATE_LIMITED_REMOTE" : "GENERATION_ERROR",
-        message: `Gemini Web reported an error: ${this.bannerError.text}`,
-        artifactLabel: "banner-error",
-        warnings: [...this.warnings],
-      };
-    }
+    const interrupted = this.finalizeAuthOrBanner();
+    if (interrupted) return interrupted;
 
     if (reason === "hard_timeout") {
-      if (this.confirmedComplete && this.finalMarkdown?.trim()) {
-        return {
-          kind: "done",
-          responseMarkdown: this.finalMarkdown,
-          warnings: [
-            ...this.warnings,
-            "Completed response rescued at responseTimeoutSeconds boundary.",
-          ],
-        };
-      }
-      const best =
-        (finalSample?.markdown?.trim() ? finalSample.markdown : "") || this.lastMarkdown;
-      if (best.trim()) {
-        return {
-          kind: "incomplete",
-          responseMarkdown: best,
-          warnings: [
-            ...this.warnings,
-            `Response did not finish within ${this.config.responseTimeoutSeconds}s; returning partial text.`,
-          ],
-        };
-      }
-      return {
-        kind: "error",
-        code: "EXTRACTION_FAILED",
-        message: `Timed out after ${this.config.responseTimeoutSeconds}s with no extractable response.`,
-        artifactLabel: "extraction-empty",
-        warnings: [...this.warnings],
-      };
+      return this.finalizeHardTimeout(finalSample);
     }
 
     if (this.confirmedComplete && this.finalMarkdown?.trim()) {

@@ -220,6 +220,84 @@ export class JobProgressTracker {
   }
 }
 
+const STATIC_ERROR_HINTS: Record<string, JobRecoveryHint> = {
+  LOGIN_REQUIRED: {
+    action_required: "user_login",
+    requires_user_action: true,
+    next_tool: "gemini_status",
+    note: "Ask the user to sign in manually in the visible Chrome window, then call gemini_status or gemini_result(job_id).",
+  },
+  HUMAN_VERIFICATION_REQUIRED: {
+    action_required: "user_human_verification",
+    requires_user_action: true,
+    next_tool: "gemini_status",
+    note: "Ask the user to complete human verification / CAPTCHA manually in the visible Chrome window (never bypass it), then call gemini_status.",
+  },
+  CDP_UNREACHABLE: {
+    action_required: "open_browser",
+    requires_user_action: false,
+    next_tool: "gemini_open",
+    note: "Call gemini_open(start_if_needed=true) or verify Chrome CDP connectivity before retrying.",
+  },
+  CHROME_NOT_FOUND: {
+    action_required: "open_browser",
+    requires_user_action: false,
+    next_tool: "gemini_open",
+    note: "Call gemini_open(start_if_needed=true) or verify Chrome CDP connectivity before retrying.",
+  },
+  RATE_LIMITED_LOCAL: {
+    action_required: "wait_and_retry",
+    requires_user_action: false,
+    suggested_wait_seconds: 15,
+    next_tool: "gemini_send",
+    note: "Rate limit active; wait at least 15s before retrying gemini_send.",
+  },
+  RATE_LIMITED_REMOTE: {
+    action_required: "wait_and_retry",
+    requires_user_action: false,
+    suggested_wait_seconds: 15,
+    next_tool: "gemini_send",
+    note: "Rate limit active; wait at least 15s before retrying gemini_send.",
+  },
+  QUEUE_FULL: {
+    action_required: "wait_and_retry",
+    requires_user_action: false,
+    suggested_wait_seconds: 15,
+    next_tool: "gemini_result",
+    note: "Queue is full; wait for in-flight jobs via gemini_result or cancel one with gemini_cancel.",
+  },
+  MODE_VERIFICATION_FAILED: {
+    action_required: "inspect_ui",
+    requires_user_action: false,
+    next_tool: "gemini_inspect_ui",
+    note: "Call gemini_inspect_ui and inspect failure artifacts to diagnose Gemini Web UI state before retrying.",
+  },
+  SEND_FAILED: {
+    action_required: "inspect_ui",
+    requires_user_action: false,
+    next_tool: "gemini_inspect_ui",
+    note: "Call gemini_inspect_ui and inspect failure artifacts to diagnose Gemini Web UI state before retrying.",
+  },
+  UPLOAD_FAILED: {
+    action_required: "inspect_ui",
+    requires_user_action: false,
+    next_tool: "gemini_inspect_ui",
+    note: "Call gemini_inspect_ui and inspect failure artifacts to diagnose Gemini Web UI state before retrying.",
+  },
+  EXTRACTION_FAILED: {
+    action_required: "inspect_ui",
+    requires_user_action: false,
+    next_tool: "gemini_inspect_ui",
+    note: "Call gemini_inspect_ui and inspect failure artifacts to diagnose Gemini Web UI state before retrying.",
+  },
+  MODEL_SWITCH_FAILED: {
+    action_required: "inspect_ui",
+    requires_user_action: false,
+    next_tool: "gemini_inspect_ui",
+    note: "Call gemini_inspect_ui and inspect failure artifacts to diagnose Gemini Web UI state before retrying.",
+  },
+};
+
 export function buildRecoveryHint(params: {
   status: JobStatus;
   error?: JobError;
@@ -228,70 +306,24 @@ export function buildRecoveryHint(params: {
   const { status, error, conversationUrl } = params;
 
   if (error) {
-    switch (error.code) {
-      case "LOGIN_REQUIRED":
-        return {
-          action_required: "user_login",
-          requires_user_action: true,
-          next_tool: "gemini_status",
-          note: "Ask the user to sign in manually in the visible Chrome window, then call gemini_status or gemini_result(job_id).",
-        };
-      case "HUMAN_VERIFICATION_REQUIRED":
-        return {
-          action_required: "user_human_verification",
-          requires_user_action: true,
-          next_tool: "gemini_status",
-          note: "Ask the user to complete human verification / CAPTCHA manually in the visible Chrome window (never bypass it), then call gemini_status.",
-        };
-      case "CDP_UNREACHABLE":
-      case "CHROME_NOT_FOUND":
-        return {
-          action_required: "open_browser",
-          requires_user_action: false,
-          next_tool: "gemini_open",
-          note: "Call gemini_open(start_if_needed=true) or verify Chrome CDP connectivity before retrying.",
-        };
-      case "RATE_LIMITED_LOCAL":
-      case "RATE_LIMITED_REMOTE":
-      case "QUEUE_FULL":
-        return {
-          action_required: "wait_and_retry",
-          requires_user_action: false,
-          suggested_wait_seconds: 15,
-          next_tool: error.code === "QUEUE_FULL" ? "gemini_result" : "gemini_send",
-          note:
-            error.code === "QUEUE_FULL"
-              ? "Queue is full; wait for in-flight jobs via gemini_result or cancel one with gemini_cancel."
-              : "Rate limit active; wait at least 15s before retrying gemini_send.",
-        };
-      case "MODE_VERIFICATION_FAILED":
-      case "SEND_FAILED":
-      case "UPLOAD_FAILED":
-      case "EXTRACTION_FAILED":
-      case "MODEL_SWITCH_FAILED":
-        return {
-          action_required: "inspect_ui",
-          requires_user_action: false,
-          next_tool: "gemini_inspect_ui",
-          note: "Call gemini_inspect_ui and inspect failure artifacts to diagnose Gemini Web UI state before retrying.",
-        };
-      case "GENERATION_ERROR":
-        return {
-          action_required: "inspect_partial_or_retry",
-          requires_user_action: false,
-          next_tool: conversationUrl ? "gemini_result" : "gemini_send",
-          note: conversationUrl
-            ? "Gemini Web reported a generation error; inspect failure artifacts or check conversation_url before retrying."
-            : "Gemini Web reported a generation error; inspect artifacts before retrying gemini_send.",
-        };
-      default:
-        return {
-          action_required: "fix_input",
-          requires_user_action: false,
-          next_tool: "gemini_send",
-          note: "Adjust invalid or blocked parameters according to error.message and error.hint before retrying gemini_send.",
-        };
+    if (error.code === "GENERATION_ERROR") {
+      return {
+        action_required: "inspect_partial_or_retry",
+        requires_user_action: false,
+        next_tool: conversationUrl ? "gemini_result" : "gemini_send",
+        note: conversationUrl
+          ? "Gemini Web reported a generation error; inspect failure artifacts or check conversation_url before retrying."
+          : "Gemini Web reported a generation error; inspect artifacts before retrying gemini_send.",
+      };
     }
+    return (
+      STATIC_ERROR_HINTS[error.code] ?? {
+        action_required: "fix_input",
+        requires_user_action: false,
+        next_tool: "gemini_send",
+        note: "Adjust invalid or blocked parameters according to error.message and error.hint before retrying gemini_send.",
+      }
+    );
   }
 
   if (status === "queued" || status === "pending" || status === "running") {
@@ -305,12 +337,7 @@ export function buildRecoveryHint(params: {
   }
 
   if (status === "attention") {
-    return {
-      action_required: "user_login",
-      requires_user_action: true,
-      next_tool: "gemini_status",
-      note: "Manual user interaction (Google sign-in or verification) is required in the visible Chrome window before resuming.",
-    };
+    return STATIC_ERROR_HINTS.LOGIN_REQUIRED;
   }
 
   if (status === "incomplete") {

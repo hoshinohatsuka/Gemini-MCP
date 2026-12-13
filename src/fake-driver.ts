@@ -88,48 +88,14 @@ export class FakeDriver implements BrowserDriver {
     return report;
   }
 
-  async executeSend(req: ExecuteSendRequest, hooks: ExecuteSendHooks): Promise<ExecuteSendOutcome> {
-    hooks.onProgress?.({ kind: "phase", phase: "connecting", detail: "Fake Chrome CDP" });
-    const behavior = this.scenario.behavior ?? "fast";
-    if (behavior === "login_required") {
-      throw new McpToolError("LOGIN_REQUIRED", "Fake login required.");
-    }
-
-    const url = req.conversationUrl ?? this.scenario.conversationUrl ?? `https://gemini.google.com/app/${req.jobId}`;
-    hooks.onConversationUrl(url);
-
-    hooks.onProgress?.({
-      kind: "phase",
-      phase: "verifying_mode",
-      detail: `mode=${req.mode}`,
-    });
-    if (behavior === "fail_mode") {
-      const check = verifyObservedMode(req.mode, ["任务模式"], this.config.selectors);
-      throw new McpToolError(
-        "MODE_VERIFICATION_FAILED",
-        check.ok ? "Unexpected mode match" : check.reason
-      );
-    }
-
-    if (behavior === "error") {
-      throw new McpToolError("GENERATION_ERROR", "Fake Gemini generation error banner detected.");
-    }
-
-    hooks.onProgress?.({
-      kind: "phase",
-      phase: "submitting",
-      detail: `prompt_chars=${req.finalPrompt.length}`,
-    });
-    hooks.onProgress?.({
-      kind: "phase",
-      phase: "streaming",
-      detail: "Generating fake reply",
-    });
-
-    const totalDelay = this.scenario.delayMs ?? (behavior === "slow" ? 400 : 10);
+  private async waitDuringFakeGeneration(
+    req: ExecuteSendRequest,
+    hooks: ExecuteSendHooks,
+    url: string,
+    totalDelay: number
+  ): Promise<ExecuteSendOutcome | null> {
     const stepMs = 20;
-    let elapsed = 0;
-    while (elapsed < totalDelay) {
+    for (let elapsed = 0; elapsed < totalDelay; elapsed += stepMs) {
       if (hooks.isCanceled()) {
         const partial =
           this.scenario.partialMarkdown ??
@@ -144,15 +110,42 @@ export class FakeDriver implements BrowserDriver {
           warnings: ["Canceled during generation; partial output captured."],
         };
       }
-      if (behavior === "slow" && elapsed === 0) {
+      if (this.scenario.behavior === "slow" && elapsed === 0) {
         const chunk =
           this.scenario.partialMarkdown ??
           `## Progress\n\nGenerating response for \`${req.jobId}\`...`;
         hooks.onProgress?.({ kind: "text", markdown: chunk, incomplete: true });
       }
       await new Promise((resolve) => setTimeout(resolve, Math.min(stepMs, totalDelay - elapsed)));
-      elapsed += stepMs;
     }
+    return null;
+  }
+
+  async executeSend(req: ExecuteSendRequest, hooks: ExecuteSendHooks): Promise<ExecuteSendOutcome> {
+    hooks.onProgress?.({ kind: "phase", phase: "connecting", detail: "Fake Chrome CDP" });
+    const behavior = this.scenario.behavior ?? "fast";
+    if (behavior === "login_required") {
+      throw new McpToolError("LOGIN_REQUIRED", "Fake login required.");
+    }
+
+    const url = req.conversationUrl ?? this.scenario.conversationUrl ?? `https://gemini.google.com/app/${req.jobId}`;
+    hooks.onConversationUrl(url);
+    hooks.onProgress?.({ kind: "phase", phase: "verifying_mode", detail: `mode=${req.mode}` });
+
+    if (behavior === "fail_mode") {
+      const check = verifyObservedMode(req.mode, ["任务模式"], this.config.selectors);
+      throw new McpToolError("MODE_VERIFICATION_FAILED", check.ok ? "Unexpected mode match" : check.reason);
+    }
+    if (behavior === "error") {
+      throw new McpToolError("GENERATION_ERROR", "Fake Gemini generation error banner detected.");
+    }
+
+    hooks.onProgress?.({ kind: "phase", phase: "submitting", detail: `prompt_chars=${req.finalPrompt.length}` });
+    hooks.onProgress?.({ kind: "phase", phase: "streaming", detail: "Generating fake reply" });
+
+    const totalDelay = this.scenario.delayMs ?? (behavior === "slow" ? 400 : 10);
+    const canceledOutcome = await this.waitDuringFakeGeneration(req, hooks, url, totalDelay);
+    if (canceledOutcome) return canceledOutcome;
 
     const md =
       this.scenario.replyMarkdown ??

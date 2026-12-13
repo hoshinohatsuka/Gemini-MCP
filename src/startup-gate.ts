@@ -163,83 +163,103 @@ function makeNoopGate(aborted = false, timedOut = false): StartupGateHandle {
   };
 }
 
+interface ResolvedGateConfig {
+  safeKey: string;
+  lockDir: string;
+  holdTimeoutMs: number;
+  staleMs: number;
+  waitTimeoutMs: number;
+  pollMs: number;
+  signal?: AbortSignal;
+  onWarn?: (message: string) => void;
+}
+
+function positiveOr(value: number | undefined, fallback: number): number {
+  return value && value > 0 ? value : fallback;
+}
+
+function resolveGateConfig(options: StartupGateOptions): ResolvedGateConfig {
+  const holdTimeoutMs = positiveOr(options.holdTimeoutMs, DEFAULT_HOLD_TIMEOUT_MS);
+  const defaultStale = Math.max(DEFAULT_STALE_LOCK_MS, holdTimeoutMs + 5_000);
+  const safeKey = options.key.replace(/[^a-z0-9_-]/gi, "_");
+  return {
+    safeKey,
+    lockDir: path.join(options.lockRoot, `chrome-start-${safeKey}.lock`),
+    holdTimeoutMs,
+    staleMs: positiveOr(options.staleMs, defaultStale),
+    waitTimeoutMs: positiveOr(options.waitTimeoutMs, DEFAULT_WAIT_TIMEOUT_MS),
+    pollMs: positiveOr(options.pollMs, DEFAULT_POLL_MS),
+    signal: options.signal,
+    onWarn: options.onWarn,
+  };
+}
+
+async function waitForLockAcquire(
+  cfg: ResolvedGateConfig,
+  owner: string,
+  candidate: string
+): Promise<StartupGateHandle> {
+  const candidateMarker = path.join(candidate, owner);
+  const touchIntervalMs = Math.max(250, Math.min(2000, Math.floor(cfg.staleMs / 3)));
+  let lastTouchMs = Date.now();
+  const deadline = Date.now() + cfg.waitTimeoutMs;
+
+  while (!cfg.signal?.aborted) {
+    try {
+      await fs.promises.rename(candidate, cfg.lockDir);
+      await touchMarker(path.join(cfg.lockDir, owner));
+      return createGateHandle(cfg.lockDir, owner, cfg.holdTimeoutMs);
+    } catch (err) {
+      const code = getErrorCode(err);
+      if (!code || !CONTENDED_CODES.has(code)) {
+        cfg.onWarn?.(`Startup gate error for ${cfg.safeKey} (${code ?? String(err)}); continuing.`);
+        return makeNoopGate();
+      }
+    }
+
+    await reapStaleLock(cfg.lockDir, cfg.staleMs);
+    if (Date.now() >= deadline) {
+      cfg.onWarn?.(`Startup gate timed out for ${cfg.safeKey}; continuing without serialization.`);
+      return makeNoopGate(false, true);
+    }
+
+    await delay(cfg.pollMs, undefined, cfg.signal ? { signal: cfg.signal } : undefined).catch(
+      () => {}
+    );
+    const now = Date.now();
+    if (!cfg.signal?.aborted && now - lastTouchMs >= touchIntervalMs) {
+      await touchMarker(candidateMarker);
+      lastTouchMs = now;
+    }
+  }
+
+  return makeNoopGate(true, false);
+}
+
 export async function acquireStartupGate(
   options: StartupGateOptions
 ): Promise<StartupGateHandle> {
-  const { lockRoot, key, signal, onWarn } = options;
-  if (!key || signal?.aborted) {
-    return makeNoopGate(Boolean(signal?.aborted), false);
+  if (!options.key || options.signal?.aborted) {
+    return makeNoopGate(Boolean(options.signal?.aborted), false);
   }
 
-  const holdTimeoutMs =
-    options.holdTimeoutMs && options.holdTimeoutMs > 0
-      ? options.holdTimeoutMs
-      : DEFAULT_HOLD_TIMEOUT_MS;
-  const staleMs =
-    options.staleMs && options.staleMs > 0
-      ? options.staleMs
-      : Math.max(DEFAULT_STALE_LOCK_MS, holdTimeoutMs + 5_000);
-  const waitTimeoutMs =
-    options.waitTimeoutMs && options.waitTimeoutMs > 0
-      ? options.waitTimeoutMs
-      : DEFAULT_WAIT_TIMEOUT_MS;
-  const pollMs =
-    options.pollMs && options.pollMs > 0 ? options.pollMs : DEFAULT_POLL_MS;
-
-  const safeKey = key.replace(/[^a-z0-9_-]/gi, "_");
-  const lockDir = path.join(lockRoot, `chrome-start-${safeKey}.lock`);
+  const cfg = resolveGateConfig(options);
   const owner = `owner-${process.pid}-${crypto.randomUUID()}`;
-  const candidate = `${lockDir}.${owner}`;
-  const candidateMarker = path.join(candidate, owner);
+  const candidate = `${cfg.lockDir}.${owner}`;
 
   try {
-    await fs.promises.mkdir(lockRoot, { recursive: true });
+    await fs.promises.mkdir(options.lockRoot, { recursive: true });
     await fs.promises.mkdir(candidate);
-    await fs.promises.writeFile(candidateMarker, "", "utf8");
+    await fs.promises.writeFile(path.join(candidate, owner), "", "utf8");
   } catch (err) {
     const code = getErrorCode(err) ?? (err instanceof Error ? err.message : String(err));
-    onWarn?.(`Startup gate unavailable for ${safeKey} (${code}); continuing.`);
+    cfg.onWarn?.(`Startup gate unavailable for ${cfg.safeKey} (${code}); continuing.`);
     await rmRetryAsync(candidate).catch(() => {});
     return makeNoopGate();
   }
 
-  const touchIntervalMs = Math.max(250, Math.min(2000, Math.floor(staleMs / 3)));
-  let lastTouchMs = Date.now();
-  const deadline = Date.now() + waitTimeoutMs;
-
   try {
-    while (!signal?.aborted) {
-      try {
-        await fs.promises.rename(candidate, lockDir);
-        await touchMarker(path.join(lockDir, owner));
-        return createGateHandle(lockDir, owner, holdTimeoutMs);
-      } catch (err) {
-        const code = getErrorCode(err);
-        if (!code || !CONTENDED_CODES.has(code)) {
-          onWarn?.(
-            `Startup gate error for ${safeKey} (${code ?? String(err)}); continuing.`
-          );
-          return makeNoopGate();
-        }
-      }
-
-      await reapStaleLock(lockDir, staleMs);
-
-      if (Date.now() >= deadline) {
-        onWarn?.(`Startup gate timed out for ${safeKey}; continuing without serialization.`);
-        return makeNoopGate(false, true);
-      }
-
-      await delay(pollMs, undefined, signal ? { signal } : undefined).catch(() => {});
-
-      const now = Date.now();
-      if (!signal?.aborted && now - lastTouchMs >= touchIntervalMs) {
-        await touchMarker(candidateMarker);
-        lastTouchMs = now;
-      }
-    }
-
-    return makeNoopGate(true, false);
+    return await waitForLockAcquire(cfg, owner, candidate);
   } finally {
     await rmRetryAsync(candidate).catch(() => {});
   }
