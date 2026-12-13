@@ -3,12 +3,14 @@ import {
   anyVisible,
   captureFailureArtifacts,
   countResponses,
-  detectAuthOrCaptcha,
   detectBannerError,
+  detectExistingThreadMode,
+  dismissBenignOverlayAndRetry,
   firstVisible,
   readModelLabel,
   readObservedActiveChips,
   sleep,
+  throwIfAuthOrCaptcha,
 } from "./cdp-dom.js";
 import { matchesAnyLabel, verifyObservedMode } from "./mode-guard.js";
 import {
@@ -25,22 +27,6 @@ export function assertConnected(browser: Browser, page: Page): void {
       "CDP_UNREACHABLE",
       "Browser or Gemini tab disconnected during operation."
     );
-  }
-}
-
-async function throwIfAuthOrCaptcha(page: Page, selectors: SelectorsConfig): Promise<void> {
-  const gate = await detectAuthOrCaptcha(page, selectors);
-  if (gate === "human_verification_required") {
-    throw new McpToolError(
-      "HUMAN_VERIFICATION_REQUIRED",
-      "Human verification / CAPTCHA detected on Gemini Web. Stopping immediately without bypassing.",
-      { hint: "Complete the verification manually in the visible Chrome window, then retry." }
-    );
-  }
-  if (gate === "login_required") {
-    throw new McpToolError("LOGIN_REQUIRED", "Gemini Web requires Google sign-in.", {
-      hint: "Sign in manually in the visible Chrome window, then retry.",
-    });
   }
 }
 
@@ -135,7 +121,9 @@ async function ensureChatMode(
 }
 
 async function clickTaskModeControl(page: Page, selectors: SelectorsConfig): Promise<boolean> {
-  const candidates = page.locator("button, [role='menuitem'], [role='menuitemcheckbox']");
+  const candidates = page.locator(
+    "button:not(model-response button):not(bard-sidenav button), [role='menuitem']:not(model-response [role='menuitem']):not(bard-sidenav [role='menuitem']), [role='menuitemcheckbox']:not(model-response [role='menuitemcheckbox']):not(bard-sidenav [role='menuitemcheckbox']), gem-menu-item:not(model-response gem-menu-item):not(bard-sidenav gem-menu-item)"
+  );
   const count = await candidates.count().catch(() => 0);
   for (let i = 0; i < count; i++) {
     const el = candidates.nth(i);
@@ -146,7 +134,23 @@ async function clickTaskModeControl(page: Page, selectors: SelectorsConfig): Pro
       matchesAnyLabel(text, selectors.taskModeLabels) ||
       matchesAnyLabel(aria, selectors.taskModeLabels)
     ) {
-      await el.click({ timeout: 3000 });
+      const pressed = (await el.getAttribute("aria-pressed").catch(() => "")) || "";
+      const checked = (await el.getAttribute("aria-checked").catch(() => "")) || "";
+      if (pressed === "true" || checked === "true") {
+        return true;
+      }
+      try {
+        await el.click({ timeout: 3000 });
+      } catch {
+        const retried = await dismissBenignOverlayAndRetry(
+          page,
+          el,
+          selectors,
+          undefined,
+          "clickTaskModeControl"
+        );
+        if (!retried) return false;
+      }
       return true;
     }
   }
@@ -158,18 +162,35 @@ async function ensureTaskMode(
   selectors: SelectorsConfig,
   initialChips: string[] | null
 ): Promise<string[] | null> {
-  let toggled = await clickTaskModeControl(page, selectors);
+  // Wait briefly for Gemini Web's composer mode pills ([对话] / [任务]) to hydrate after initial navigation.
+  const hydrateDeadline = Date.now() + 4500;
+  let toggled = false;
+  while (Date.now() < hydrateDeadline) {
+    toggled = await clickTaskModeControl(page, selectors);
+    if (toggled) break;
+    await sleep(300);
+  }
+
   if (!toggled) {
     const toolsBtn = await firstVisible(page, selectors.toolsButton);
     if (toolsBtn) {
       await toolsBtn.click({ timeout: 3000 }).catch(() => {});
       await sleep(400);
       toggled = await clickTaskModeControl(page, selectors);
+      if (!toggled) {
+        await page.keyboard.press("Escape").catch(() => {});
+      }
     }
   }
   if (!toggled) return initialChips;
-  await sleep(400);
-  return readObservedActiveChips(page, selectors);
+
+  const verifyDeadline = Date.now() + 2500;
+  let chips = await readObservedActiveChips(page, selectors);
+  while (Date.now() < verifyDeadline && !verifyObservedMode("task", chips, selectors).ok) {
+    await sleep(250);
+    chips = await readObservedActiveChips(page, selectors);
+  }
+  return chips;
 }
 
 export async function ensureMode(
@@ -178,6 +199,22 @@ export async function ensureMode(
   selectors: SelectorsConfig,
   artifactDir: string
 ): Promise<Mode> {
+  const existingMode = await detectExistingThreadMode(page);
+  if (existingMode) {
+    if (existingMode === requested) {
+      return existingMode;
+    }
+    const artifacts = await captureFailureArtifacts(page, selectors, artifactDir, "mode-failed");
+    throw new McpToolError(
+      "MODE_VERIFICATION_FAILED",
+      `Existing Gemini thread is locked to '${existingMode}' mode and cannot switch to '${requested}'.`,
+      {
+        hint: `Existing Gemini conversation threads lock their initial mode. Omit conversation_url/continue_last to start a new thread, or pass mode='${existingMode}'.`,
+        artifacts,
+      }
+    );
+  }
+
   let chips = await readObservedActiveChips(page, selectors);
   const initialCheck = verifyObservedMode(requested, chips, selectors);
   if (initialCheck.ok) {
@@ -436,47 +473,6 @@ export async function prepareConversationPage(
     await sleep(500);
   } else if (page.url() !== config.baseUrl) {
     await page.goto(config.baseUrl, { waitUntil: "domcontentloaded", timeout: 30000 });
-  }
-}
-
-const BENIGN_DISMISS_PATTERN =
-  /^(知道了|好的|关闭|不用了|跳过|暂不|got it|dismiss|close|no thanks|not now|skip)$/i;
-
-async function clickBenignOverlayDismissButton(page: Page): Promise<boolean> {
-  const buttons = page.locator(".cdk-overlay-container button");
-  const count = await buttons.count().catch(() => 0);
-  for (let i = 0; i < count; i++) {
-    const btn = buttons.nth(i);
-    if (!(await btn.isVisible().catch(() => false))) continue;
-    const text = ((await btn.innerText().catch(() => "")) || "").trim();
-    const aria = ((await btn.getAttribute("aria-label").catch(() => "")) || "").trim();
-    if (BENIGN_DISMISS_PATTERN.test(text) || BENIGN_DISMISS_PATTERN.test(aria)) {
-      await btn.click({ timeout: 2000 }).catch(() => {});
-      await sleep(200);
-      return true;
-    }
-  }
-  return false;
-}
-
-async function dismissBenignOverlayAndRetry(
-  page: Page,
-  target: Locator,
-  selectors: SelectorsConfig,
-  logger: Logger | undefined,
-  actionName: string
-): Promise<boolean> {
-  await throwIfAuthOrCaptcha(page, selectors);
-  logger?.warn(`${actionName}: click intercepted; dismissing benign overlay`);
-  await page.keyboard.press("Escape").catch(() => {});
-  await sleep(200);
-  await clickBenignOverlayDismissButton(page);
-  try {
-    await target.click({ timeout: 2500 });
-    return true;
-  } catch {
-    await throwIfAuthOrCaptcha(page, selectors);
-    return false;
   }
 }
 

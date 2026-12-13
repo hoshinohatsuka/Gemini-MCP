@@ -3,7 +3,7 @@ import path from "node:path";
 import { Locator, Page } from "playwright-core";
 import { extractMarkdownFromHtml } from "./extractor.js";
 import { filterObservedChips, ObservedChipCandidate } from "./mode-guard.js";
-import { SelectorsConfig } from "./types.js";
+import { Logger, McpToolError, Mode, SelectorsConfig } from "./types.js";
 
 export interface UiSnapshot {
   url: string;
@@ -290,4 +290,110 @@ export async function captureFailureArtifacts(
     // Never mask original error.
   }
   return saved;
+}
+
+export async function throwIfAuthOrCaptcha(page: Page, selectors: SelectorsConfig): Promise<void> {
+  const gate = await detectAuthOrCaptcha(page, selectors);
+  if (gate === "human_verification_required") {
+    throw new McpToolError(
+      "HUMAN_VERIFICATION_REQUIRED",
+      "Human verification / CAPTCHA detected on Gemini Web. Stopping immediately without bypassing.",
+      { hint: "Complete the verification manually in the visible Chrome window, then retry." }
+    );
+  }
+  if (gate === "login_required") {
+    throw new McpToolError("LOGIN_REQUIRED", "Gemini Web requires Google sign-in.", {
+      hint: "Sign in manually in the visible Chrome window, then retry.",
+    });
+  }
+}
+
+const BENIGN_DISMISS_PATTERN =
+  /^(知道了|好的|关闭|跳过|暂不|got it|dismiss|close|not now|skip)$/i;
+
+const CONSENT_DIALOG_PATTERN =
+  /(条款|隐私权声明|将任务交给\s*gemini|terms of service|privacy notice)/i;
+
+async function clickBenignOverlayDismissButton(page: Page): Promise<boolean> {
+  const overlayText = (await page.locator(".cdk-overlay-container").innerText().catch(() => "")) || "";
+  if (CONSENT_DIALOG_PATTERN.test(overlayText)) {
+    return false;
+  }
+  const buttons = page.locator(".cdk-overlay-container button");
+  const count = await buttons.count().catch(() => 0);
+  for (let i = 0; i < count; i++) {
+    const btn = buttons.nth(i);
+    if (!(await btn.isVisible().catch(() => false))) continue;
+    const text = ((await btn.innerText().catch(() => "")) || "").trim();
+    const aria = ((await btn.getAttribute("aria-label").catch(() => "")) || "").trim();
+    if (BENIGN_DISMISS_PATTERN.test(text) || BENIGN_DISMISS_PATTERN.test(aria)) {
+      await btn.click({ timeout: 2000 }).catch(() => {});
+      await sleep(200);
+      return true;
+    }
+  }
+  return false;
+}
+
+export async function dismissBenignOverlayAndRetry(
+  page: Page,
+  target: Locator,
+  selectors: SelectorsConfig,
+  logger: Logger | undefined,
+  actionName: string
+): Promise<boolean> {
+  await throwIfAuthOrCaptcha(page, selectors);
+  logger?.warn(`${actionName}: click intercepted; dismissing benign overlay`);
+  await page.keyboard.press("Escape").catch(() => {});
+  await sleep(200);
+  await clickBenignOverlayDismissButton(page);
+  try {
+    await target.click({ timeout: 2500 });
+    return true;
+  } catch {
+    await throwIfAuthOrCaptcha(page, selectors);
+    return false;
+  }
+}
+
+export async function detectExistingThreadMode(
+  page: Page
+): Promise<Mode | null> {
+  return page
+    .evaluate(() => {
+      const hasThreadPath = /\/app\/[a-z0-9_-]{6,}/i.test(window.location.pathname);
+      const hasResponses = document.querySelectorAll("model-response").length > 0;
+      if (!hasThreadPath && !hasResponses) return null;
+
+      const isVisible = (el: Element): boolean => {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        const style = window.getComputedStyle(el);
+        return style.visibility !== "hidden" && style.display !== "none";
+      };
+
+      const buttons = Array.from(document.querySelectorAll("button")).filter(
+        (b) => !b.closest("model-response") && !b.closest("bard-sidenav") && isVisible(b)
+      );
+
+      let hasModePills = false;
+      let hasShare = false;
+      let hasDoneBtn = false;
+      for (const btn of buttons) {
+        const txt = (btn.textContent ?? "").trim().toLowerCase();
+        const aria = (btn.getAttribute("aria-label") ?? "").trim().toLowerCase();
+        if (txt === "对话" || txt === "任务" || txt === "chat" || txt === "task") {
+          hasModePills = true;
+        }
+        if (aria.includes("分享") || aria.includes("share")) {
+          hasShare = true;
+        }
+        if (txt === "完成" || txt === "done") {
+          hasDoneBtn = true;
+        }
+      }
+      if (hasModePills) return null;
+      return hasShare && hasDoneBtn ? "task" : "chat";
+    })
+    .catch(() => null);
 }

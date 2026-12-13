@@ -199,7 +199,7 @@ export interface PreparedUpload {
 export interface SendInput {
   prompt: string;
   intent: Intent;
-  mode: Mode;
+  mode?: Mode;
   task_reason?: string;
   diff?: string;
   files?: string[];
@@ -287,6 +287,7 @@ export interface JobResult {
   intent: Intent;
   mode_requested: Mode;
   mode_verified?: Mode;
+  task_reason?: string;
   model_label?: string;
   needs_user_action?: "login_required" | "human_verification_required";
   upload_summary?: UploadSummary;
@@ -323,6 +324,7 @@ export interface JobMeta {
   intent: Intent;
   mode_requested: Mode;
   mode_verified?: Mode;
+  task_reason?: string;
   model_label?: string;
   upload_summary: UploadSummary;
   files: FileManifestEntry[];

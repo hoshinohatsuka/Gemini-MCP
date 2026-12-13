@@ -14,6 +14,7 @@ import {
   anyVisible,
   collectUiSnapshot,
   detectAuthOrCaptcha,
+  detectExistingThreadMode,
   extractLatestResponseMarkdown,
   firstVisible,
   readModelLabel,
@@ -275,7 +276,10 @@ export class CdpDriver implements BrowserDriver {
 
       let observedMode: Mode | "unknown" = "unknown";
       if (composer && chips !== null) {
-        if (verifyObservedMode("task", chips, selectors).ok) {
+        const threadMode = await detectExistingThreadMode(page);
+        if (threadMode) {
+          observedMode = threadMode;
+        } else if (verifyObservedMode("task", chips, selectors).ok) {
           observedMode = "task";
         } else if (verifyObservedMode("chat", chips, selectors).ok) {
           observedMode = "chat";

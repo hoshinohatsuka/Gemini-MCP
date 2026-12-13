@@ -227,6 +227,45 @@ describe("stdio MCP integration", () => {
       assert.equal(statusAfterJson.recent_jobs?.[0].job_id, contJson.job_id);
       assert.ok((statusAfterJson.config_layers?.length ?? 0) >= 4);
       assert.ok((statusAfterJson.config_provenance?.length ?? 0) >= 3);
+
+      const defaultTaskRes = await client.request(9, "tools/call", {
+        name: "gemini_send",
+        arguments: {
+          prompt: "Run default task mode without explicit intent/mode/task_reason",
+          task_reason: "Check optional task_reason passthrough",
+          wait_seconds: 10,
+        },
+      });
+      const defaultTaskText = (
+        (defaultTaskRes.result?.content as Array<{ text: string }>)[0] ?? {}
+      ).text;
+      const defaultTaskJson = JSON.parse(defaultTaskText) as {
+        status: string;
+        intent: string;
+        mode_requested: string;
+        mode_verified?: string;
+        task_reason?: string;
+      };
+      assert.equal(defaultTaskJson.status, "done");
+      assert.equal(defaultTaskJson.intent, "light_edit");
+      assert.equal(defaultTaskJson.mode_requested, "task");
+      assert.equal(defaultTaskJson.mode_verified, "task");
+      assert.equal(defaultTaskJson.task_reason, "Check optional task_reason passthrough");
+
+      const blockedQaRes = await client.request(10, "tools/call", {
+        name: "gemini_send",
+        arguments: {
+          prompt: "Should reject qa with mode=task",
+          intent: "qa",
+          mode: "task",
+        },
+      });
+      assert.equal(blockedQaRes.result?.isError, true);
+      const blockedQaText = ((blockedQaRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
+      assert.equal(
+        (JSON.parse(blockedQaText) as { error?: { code?: string } }).error?.code,
+        "MODE_GUARD_BLOCKED"
+      );
     } finally {
       await client.close();
     }

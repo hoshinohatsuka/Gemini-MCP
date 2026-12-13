@@ -47,6 +47,7 @@ interface ActiveTask {
   force: boolean;
   model?: string;
   canceled: boolean;
+  settled: boolean;
   responseMarkdown?: string;
   enqueuedAtMs: number;
   startedAtMs?: number;
@@ -278,9 +279,11 @@ export class JobManager {
       throw err;
     }
 
+    const taskReason = input.task_reason?.trim() || undefined;
     const finalPrompt = buildPromptEnvelope({
       prompt: input.prompt,
       intent: input.intent,
+      taskReason,
       diff: input.diff,
       language: input.language,
       files: prepared.files,
@@ -303,6 +306,7 @@ export class JobManager {
       ...(resolvedTarget.conversationUrl ? { conversation_url: resolvedTarget.conversationUrl } : {}),
       intent: input.intent,
       mode_requested: validatedMode,
+      ...(taskReason ? { task_reason: taskReason } : {}),
       upload_summary: prepared.upload_summary,
       files: prepared.files,
       skipped_files: prepared.skipped_files,
@@ -340,6 +344,7 @@ export class JobManager {
       force: input.force,
       model: input.model,
       canceled: false,
+      settled: false,
       enqueuedAtMs,
       progress,
       lastProgressPersistMs: enqueuedAtMs,
@@ -431,6 +436,7 @@ export class JobManager {
       task.meta.status = "canceled";
       task.meta.finished_at = new Date().toISOString();
       await this.persistTerminalCommit(task);
+      task.settled = true;
       task.resolveDone(this.toJobResult(task));
       this.activeTask = null;
       this.pumpQueue();
@@ -488,6 +494,7 @@ export class JobManager {
       );
       await this.persistTerminalCommit(task);
     } finally {
+      task.settled = true;
       task.resolveDone(this.toJobResult(task));
       this.activeTask = null;
       this.pumpQueue();
@@ -538,10 +545,7 @@ export class JobManager {
     effectiveWaitSeconds: number,
     options?: { observeOnly?: boolean }
   ): Promise<JobResult> {
-    if (
-      effectiveWaitSeconds > 0 &&
-      (live.meta.status === "queued" || live.meta.status === "running")
-    ) {
+    if (effectiveWaitSeconds > 0 && !live.settled) {
       const res = await raceWithTimeout(live.donePromise, effectiveWaitSeconds * 1000);
       if (res !== "timeout") {
         return options?.observeOnly ? this.toJobResult(live, options) : res;
@@ -614,6 +618,7 @@ export class JobManager {
       live.meta.finished_at = new Date().toISOString();
       live.meta.warnings.push("Canceled while queued.");
       await this.persistTerminalCommit(live);
+      live.settled = true;
       const res = this.toJobResult(live);
       live.resolveDone(res);
       return res;

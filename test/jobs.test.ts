@@ -378,4 +378,40 @@ describe("JobManager", () => {
       (err: unknown) => (err as { code?: string })?.code === "INVALID_INPUT"
     );
   });
+
+  it("defaults architecture, review, and light_edit to task mode and preserves optional task_reason", async () => {
+    const driver = new FakeDriver(config, {
+      behavior: "fast",
+      delayMs: 5,
+      replyMarkdown: "## 结论\n\nTask mode verified.",
+    });
+    const manager = new JobManager(config, driver, createLogger(homeDir));
+
+    const archJob = await manager.submit({
+      ...makeBaseInput({ intent: "architecture", task_reason: "需要深度分析" }),
+      mode: undefined,
+      wait_seconds: 5,
+    });
+    assert.equal(archJob.status, "done");
+    assert.equal(archJob.mode_requested, "task");
+    assert.equal(archJob.mode_verified, "task");
+    assert.equal(archJob.task_reason, "需要深度分析");
+    const promptMd = fs.readFileSync(path.join(archJob.artifact_dir, "prompt.md"), "utf8");
+    assert.ok(promptMd.includes("## Task 原因说明\n需要深度分析"));
+
+    const reviewNoReason = await manager.submit({
+      ...makeBaseInput({ intent: "review" }),
+      mode: undefined,
+      wait_seconds: 5,
+    });
+    assert.equal(reviewNoReason.mode_requested, "task");
+    assert.equal(reviewNoReason.task_reason, undefined);
+
+    const qaDefault = await manager.submit({
+      ...makeBaseInput({ intent: "qa" }),
+      mode: undefined,
+      wait_seconds: 5,
+    });
+    assert.equal(qaDefault.mode_requested, "chat");
+  });
 });

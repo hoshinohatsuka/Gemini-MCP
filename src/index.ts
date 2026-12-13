@@ -10,7 +10,7 @@ import { registerTools } from "./tools.js";
 const SERVER_INSTRUCTIONS = [
   "Workflow for delegating planning, architecture reviews, and QA to Gemini Web:",
   "1. Check readiness with gemini_status first; if Chrome CDP is unreachable, call gemini_open(start_if_needed=true).",
-  "2. Hard rule: intent='plan', 'architecture', and 'review' are strictly locked to mode='chat'. Never pass mode='task' for those intents.",
+  "2. Mode rules: intent='light_edit' (default), 'architecture', and 'review' default to mode='task' (pass mode='chat' to override). intent='plan' and 'qa' are strictly locked to mode='chat'—never pass mode='task' for plan or qa. task_reason is optional and passed through when supplied.",
   "3. Attach workspace context via files / directories (and set base_dir when using relative paths). Omit `model` unless the user explicitly names one.",
   "4. If gemini_send returns status 'pending' or 'queued', do NOT re-submit gemini_send; wait with gemini_result(job_id, wait_seconds=30) or pass observe_only=true for a bounded <=8 KiB progress snapshot.",
   "5. Reuse conversation_url, continue_job_id, continue_last=true, or reuse_current=true for follow-up turns in the same thread; gemini_result() also defaults to the latest job when job_id is omitted.",

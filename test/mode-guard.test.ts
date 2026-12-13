@@ -23,22 +23,37 @@ const SELECTORS = {
 };
 
 describe("mode-guard", () => {
-  it("defaults to chat mode", () => {
-    const mode = validateRequestedMode({
-      intent: "plan",
-      allowTaskMode: true,
-    });
-    assert.equal(mode, "chat");
+  it("defaults light_edit, architecture, and review to task mode and locks plan and qa to chat mode", () => {
+    for (const intent of ["light_edit", "architecture", "review"] as const) {
+      assert.equal(
+        validateRequestedMode({ intent, allowTaskMode: true }),
+        "task",
+        `Expected ${intent} to default to task`
+      );
+      assert.equal(
+        validateRequestedMode({ intent, mode: "chat", allowTaskMode: true }),
+        "chat",
+        `Expected ${intent} to allow explicit chat override`
+      );
+    }
+
+    for (const intent of ["plan", "qa"] as const) {
+      assert.equal(
+        validateRequestedMode({ intent, allowTaskMode: true }),
+        "chat",
+        `Expected ${intent} to default to chat`
+      );
+    }
   });
 
-  it("hard-blocks task mode for plan, architecture, and review intents", () => {
-    for (const intent of ["plan", "architecture", "review"] as const) {
+  it("hard-blocks task mode for plan and qa intents", () => {
+    for (const intent of ["plan", "qa"] as const) {
       assert.throws(
         () =>
           validateRequestedMode({
             intent,
             mode: "task",
-            taskReason: "Try letting web agent plan autonomously",
+            taskReason: "Try letting web agent act autonomously",
             allowTaskMode: true,
           }),
         (err: unknown) => err instanceof McpToolError && err.code === "MODE_GUARD_BLOCKED"
@@ -57,29 +72,44 @@ describe("mode-guard", () => {
         }),
       (err: unknown) => err instanceof McpToolError && err.code === "TASK_MODE_DISABLED"
     );
-  });
 
-  it("requires a concrete task_reason (>= 6 chars) when mode=task", () => {
     assert.throws(
       () =>
         validateRequestedMode({
-          intent: "light_edit",
-          mode: "task",
-          taskReason: "edit",
-          allowTaskMode: true,
+          intent: "architecture",
+          allowTaskMode: false,
         }),
-      (err: unknown) => err instanceof McpToolError && err.code === "MODE_GUARD_BLOCKED"
+      (err: unknown) => err instanceof McpToolError && err.code === "TASK_MODE_DISABLED"
     );
   });
 
-  it("allows mode=task for light_edit with concrete task_reason", () => {
-    const mode = validateRequestedMode({
-      intent: "light_edit",
-      mode: "task",
-      taskReason: "Draft a lightweight SVG icon file",
-      allowTaskMode: true,
-    });
-    assert.equal(mode, "task");
+  it("allows mode=task without task_reason or with optional task_reason", () => {
+    assert.equal(
+      validateRequestedMode({
+        intent: "light_edit",
+        mode: "task",
+        allowTaskMode: true,
+      }),
+      "task"
+    );
+    assert.equal(
+      validateRequestedMode({
+        intent: "architecture",
+        mode: "task",
+        taskReason: "short",
+        allowTaskMode: true,
+      }),
+      "task"
+    );
+    assert.equal(
+      validateRequestedMode({
+        intent: "review",
+        mode: "task",
+        taskReason: "Draft a thorough diff review",
+        allowTaskMode: true,
+      }),
+      "task"
+    );
   });
 
   it("matches ASCII words safely without false positives like multitasking", () => {

@@ -14,6 +14,7 @@ function safeFenceFor(text: string): string {
 export function buildPromptEnvelope(params: {
   prompt: string;
   intent: Intent;
+  taskReason?: string;
   diff?: string;
   language: OutputLanguage;
   files: FileManifestEntry[];
@@ -93,6 +94,13 @@ export function buildPromptEnvelope(params: {
         ? `随附上下文文件（共 ${params.files.length} 项，传输方式：${params.strategyUsed}）：`
         : `Attached context files (${params.files.length} total, delivery: ${params.strategyUsed}):`;
     parts.push(`${heading}\n${fileLines.join("\n")}`);
+  }
+
+  const trimmedReason = params.taskReason?.trim();
+  if (trimmedReason) {
+    parts.push(
+      lang === "zh" ? `## Task 原因说明\n${trimmedReason}` : `## Task Reason\n${trimmedReason}`
+    );
   }
 
   parts.push(lang === "zh" ? `## 任务需求\n${trimmedPrompt}` : `## Request\n${trimmedPrompt}`);

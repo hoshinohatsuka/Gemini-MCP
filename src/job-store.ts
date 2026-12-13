@@ -465,6 +465,7 @@ export function assembleJobResult(params: {
     intent: meta.intent,
     mode_requested: meta.mode_requested,
     ...(meta.mode_verified ? { mode_verified: meta.mode_verified } : {}),
+    ...(meta.task_reason ? { task_reason: meta.task_reason } : {}),
     ...(meta.model_label ? { model_label: meta.model_label } : {}),
     ...(needsUserAction ? { needs_user_action: needsUserAction } : {}),
     upload_summary: meta.upload_summary,

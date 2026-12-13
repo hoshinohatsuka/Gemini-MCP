@@ -55,11 +55,36 @@ describe("envelope", () => {
     const out = buildPromptEnvelope({
       prompt: "Just answer concisely.",
       intent: "qa",
+      taskReason: "Should not wrap raw prompts",
       language: "zh",
       files: SAMPLE_FILES,
       strategyUsed: "attach",
       rawPrompt: true,
     });
     assert.equal(out, "Just answer concisely.");
+  });
+
+  it("passes through optional taskReason into structured envelope when provided", () => {
+    const outZh = buildPromptEnvelope({
+      prompt: "检查并发队列",
+      intent: "architecture",
+      taskReason: "需要深度分析锁竞态",
+      language: "zh",
+      files: SAMPLE_FILES,
+      strategyUsed: "attach",
+      rawPrompt: false,
+    });
+    assert.ok(outZh.includes("## Task 原因说明\n需要深度分析锁竞态"));
+
+    const outEn = buildPromptEnvelope({
+      prompt: "Review diff",
+      intent: "review",
+      taskReason: "Check error paths",
+      language: "en",
+      files: SAMPLE_FILES,
+      strategyUsed: "attach",
+      rawPrompt: false,
+    });
+    assert.ok(outEn.includes("## Task Reason\nCheck error paths"));
   });
 });

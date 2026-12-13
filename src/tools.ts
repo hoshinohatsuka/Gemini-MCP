@@ -161,23 +161,22 @@ function registerSendTool(server: McpServer, deps: ToolDeps): void {
     "gemini_send",
     {
       description:
-        "Send structured requirements and batch files/directories from Antigravity to Gemini Web. Defaults strictly to mode='chat' for planning, architecture, and code review (hard-blocked from task mode to avoid sub-agent drift). Only intent='light_edit' or 'qa' may request mode='task' with an explicit task_reason. Returns JobResult; if status is 'pending' or 'queued', poll with gemini_result(job_id).",
+        "Send structured requirements and batch files/directories from Antigravity to Gemini Web. Defaults to mode='task' via intent='light_edit' (and defaults to 'task' for architecture/review; explicit mode='chat' override is allowed). intent='plan' and 'qa' remain strictly locked to mode='chat'. task_reason is optional and passed through when supplied. Returns JobResult; if status is 'pending' or 'queued', poll with gemini_result(job_id).",
       inputSchema: {
         prompt: z.string().min(1).describe("Structured prompt / requirements / review question."),
         intent: z
           .enum(["plan", "architecture", "review", "qa", "light_edit"])
           .optional()
-          .default("plan")
-          .describe("Task intent. plan/architecture/review are hard-locked to mode='chat'."),
+          .default("light_edit")
+          .describe("Task intent. light_edit/architecture/review default to mode='task'; plan and qa are hard-locked to mode='chat'."),
         mode: z
           .enum(["chat", "task"])
           .optional()
-          .default("chat")
-          .describe("Gemini Web mode. Defaults to 'chat'. Plan/architecture/review always require 'chat'; use 'task' only for light_edit or qa with task_reason."),
+          .describe("Gemini Web mode. Defaults to 'task' for light_edit/architecture/review and 'chat' for plan/qa. Plan/qa always require 'chat'."),
         task_reason: z
           .string()
           .optional()
-          .describe("Required concrete reason (>= 6 chars) when mode='task' is requested; omit when mode='chat'."),
+          .describe("Optional note explaining why task mode is used; passed through to the prompt envelope and recorded in job metadata when supplied."),
         diff: z
           .string()
           .optional()

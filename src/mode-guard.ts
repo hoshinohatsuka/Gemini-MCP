@@ -1,6 +1,11 @@
 import { Intent, McpToolError, Mode, SelectorsConfig } from "./types.js";
 
-export const LOCKED_CHAT_INTENTS = new Set<Intent>(["plan", "architecture", "review"]);
+export const LOCKED_CHAT_INTENTS = new Set<Intent>(["plan", "qa"]);
+export const TASK_DEFAULT_INTENTS = new Set<Intent>(["light_edit", "architecture", "review"]);
+
+export function getDefaultModeForIntent(intent: Intent): Mode {
+  return LOCKED_CHAT_INTENTS.has(intent) ? "chat" : "task";
+}
 
 export function validateRequestedMode(params: {
   intent: Intent;
@@ -8,36 +13,25 @@ export function validateRequestedMode(params: {
   taskReason?: string;
   allowTaskMode: boolean;
 }): Mode {
-  const mode: Mode = params.mode ?? "chat";
+  const mode: Mode = params.mode ?? getDefaultModeForIntent(params.intent);
 
   if (mode === "task") {
+    if (LOCKED_CHAT_INTENTS.has(params.intent)) {
+      throw new McpToolError(
+        "MODE_GUARD_BLOCKED",
+        `Intent "${params.intent}" is hard-locked to mode="chat" to avoid autonomous sub-agent drift during planning and lightweight Q&A.`,
+        {
+          hint: 'Keep mode="chat" for plan and qa. Only intent="light_edit", "architecture", or "review" may use mode="task".',
+        }
+      );
+    }
+
     if (!params.allowTaskMode) {
       throw new McpToolError(
         "TASK_MODE_DISABLED",
         "Task mode is globally disabled by configuration (allowTaskMode=false).",
         {
           hint: 'Use mode="chat" or enable allowTaskMode in config/default.json.',
-        }
-      );
-    }
-
-    if (LOCKED_CHAT_INTENTS.has(params.intent)) {
-      throw new McpToolError(
-        "MODE_GUARD_BLOCKED",
-        `Intent "${params.intent}" is hard-locked to mode="chat" to avoid autonomous sub-agent drift during planning/architecture/review.`,
-        {
-          hint: 'Keep mode="chat" for plan, architecture, and review. Only intent="light_edit" or "qa" may request mode="task".',
-        }
-      );
-    }
-
-    const reason = params.taskReason?.trim() ?? "";
-    if (reason.length < 6) {
-      throw new McpToolError(
-        "MODE_GUARD_BLOCKED",
-        'Switching to mode="task" requires a concrete task_reason (>= 6 characters) explaining the lightweight file/task edit.',
-        {
-          hint: 'Provide task_reason or use mode="chat".',
         }
       );
     }
