@@ -15,7 +15,7 @@ import {
   isBrowserChannel,
   probeCdp,
 } from "./launcher.js";
-import { matchesAnyLabel, verifyObservedMode } from "./mode-guard.js";
+import { filterObservedChips, matchesAnyLabel, ObservedChipCandidate, verifyObservedMode } from "./mode-guard.js";
 import {
   AppConfig,
   InspectReport,
@@ -325,9 +325,10 @@ export class CdpDriver implements BrowserDriver {
   private async readObservedActiveChips(page: Page): Promise<string[] | null> {
     const selectors = this.config.selectors.activeChipSelectors;
     try {
-      return await page.evaluate((chipSelectors) => {
+      const rawCandidates = await page.evaluate((chipSelectors) => {
         const root: ParentNode = document.body;
-        const labels = new Set<string>();
+        const collected: Array<{ label: string; inHeaderOrNav: boolean }> = [];
+        const seenKeys = new Set<string>();
 
         const isVisibleEl = (el: Element): boolean => {
           const rect = el.getBoundingClientRect();
@@ -345,9 +346,7 @@ export class CdpDriver implements BrowserDriver {
           }
           for (const el of nodes) {
             if (!isVisibleEl(el)) continue;
-            if (
-              el.closest("model-response, bard-sidenav, uploader-file-preview-container, header, nav")
-            ) {
+            if (el.closest("model-response, bard-sidenav, uploader-file-preview-container")) {
               continue;
             }
 
@@ -355,12 +354,18 @@ export class CdpDriver implements BrowserDriver {
             const aria = (el.getAttribute("aria-label") ?? "").trim().replace(/\s+/g, " ");
             const candidate = text || aria;
             if (candidate && candidate.length <= 80) {
-              labels.add(candidate);
+              const inHeaderOrNav = Boolean(el.closest("header, nav"));
+              const key = `${inHeaderOrNav ? "1" : "0"}:${candidate}`;
+              if (!seenKeys.has(key)) {
+                seenKeys.add(key);
+                collected.push({ label: candidate, inHeaderOrNav });
+              }
             }
           }
         }
-        return Array.from(labels);
+        return collected;
       }, selectors);
+      return filterObservedChips(rawCandidates as ObservedChipCandidate[], this.config.selectors);
     } catch {
       return null;
     }
@@ -682,12 +687,18 @@ export class CdpDriver implements BrowserDriver {
             matchesAnyLabel(text, this.config.selectors.uploadMenuItemLabels) ||
             matchesAnyLabel(aria, this.config.selectors.uploadMenuItemLabels)
           ) {
-            const [chooser] = await Promise.all([
-              page.waitForEvent("filechooser", { timeout: 5000 }),
-              item.click({ timeout: 3000 }),
-            ]);
-            await chooser.setFiles(attachedPaths);
-            uploaded = true;
+            try {
+              const [chooser] = await Promise.all([
+                page.waitForEvent("filechooser", { timeout: 5000 }),
+                item.click({ timeout: 3000 }),
+              ]);
+              await chooser.setFiles(attachedPaths);
+              uploaded = true;
+            } catch (err) {
+              this.logger.warn("attachFiles: upload menu filechooser failed, falling back to fileInput", {
+                error: String(err),
+              });
+            }
             break;
           }
         }
@@ -697,11 +708,21 @@ export class CdpDriver implements BrowserDriver {
     if (!uploaded) {
       for (const sel of this.config.selectors.fileInput) {
         const input = page.locator(sel);
-        if ((await input.count().catch(() => 0)) > 0) {
-          await input.first().setInputFiles(attachedPaths);
-          uploaded = true;
-          break;
+        const inputCount = await input.count().catch(() => 0);
+        for (let i = 0; i < inputCount; i++) {
+          try {
+            await input.nth(i).setInputFiles(attachedPaths);
+            uploaded = true;
+            break;
+          } catch (err) {
+            this.logger.warn("attachFiles: fileInput fallback attempt failed", {
+              selector: sel,
+              index: i,
+              error: String(err),
+            });
+          }
         }
+        if (uploaded) break;
       }
     }
 
@@ -1060,6 +1081,15 @@ export class CdpDriver implements BrowserDriver {
           throw new McpToolError(
             "HUMAN_VERIFICATION_REQUIRED",
             "Human verification interrupted response generation."
+          );
+        }
+        if (gate === "login_required") {
+          throw new McpToolError(
+            "LOGIN_REQUIRED",
+            "Google sign-in expired or redirected to login during response generation.",
+            {
+              hint: "Sign in manually in the visible Chrome window, then retry or check conversation_url via gemini_result.",
+            }
           );
         }
 

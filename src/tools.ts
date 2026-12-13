@@ -82,6 +82,7 @@ export function registerTools(
     },
     async (args) => {
       try {
+        const overallDeadline = Date.now() + args.wait_seconds * 1000;
         const launch = await ensureChromeRunning(deps.config, {
           startIfNeeded: args.start_if_needed,
           waitSeconds: args.wait_seconds,
@@ -90,11 +91,22 @@ export function registerTools(
         let status = await deps.driver.getStatus();
         if (launch.mode === "channel" && !status.gemini_tab_found && args.start_if_needed) {
           openDailyBrowserWindow(args.browser, deps.config.baseUrl);
-          const deadline = Date.now() + 8000;
-          while (Date.now() < deadline && !status.gemini_tab_found) {
+          const tabDeadline = Math.min(overallDeadline, Date.now() + 8000);
+          while (Date.now() < tabDeadline && !status.gemini_tab_found) {
             await new Promise((resolve) => setTimeout(resolve, 500));
             status = await deps.driver.getStatus();
           }
+        }
+        const readyDeadline = Math.min(overallDeadline, Date.now() + 15000);
+        while (
+          Date.now() < readyDeadline &&
+          status.cdp_reachable &&
+          !status.ok &&
+          !status.needs_user_action &&
+          (!launch.alreadyRunning || status.gemini_tab_found)
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 500));
+          status = await deps.driver.getStatus();
         }
         return jsonResult({
           ...status,

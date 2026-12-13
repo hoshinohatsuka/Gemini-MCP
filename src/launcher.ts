@@ -38,7 +38,7 @@ export function buildChannelDebuggingHint(channel: BrowserChannel): string {
   const label = channel === "msedge" ? "Edge" : "Chrome";
   return (
     `Open ${inspectUrl} in your regular ${label} browser, check "Allow remote debugging for this browser instance" (允许对此浏览器实例进行远程调试), then retry and click Allow on Chrome's prompt. ` +
-    `(If you prefer a separate persistent profile that stays logged in after first sign-in instead of using your daily browser, set GEMINI_CDP_URL=http://127.0.0.1:9222 and run scripts/launch-chrome.cmd -Isolated.)`
+    `(If you prefer a separate persistent profile that stays logged in after first sign-in instead of using your daily browser, set GEMINI_CDP_URL=http://127.0.0.1:9222 and run scripts/launch-chrome.cmd.)`
   );
 }
 

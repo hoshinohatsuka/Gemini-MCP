@@ -44,9 +44,41 @@ function generateJobId(): string {
 }
 
 function writeFileAtomic(targetPath: string, content: string): void {
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmpPath, content, "utf8");
-  fs.renameSync(tmpPath, targetPath);
+  const rand = crypto.randomBytes(4).toString("hex");
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${rand}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content, "utf8");
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true });
+    } catch {
+      // Best-effort cleanup.
+    }
+    throw err;
+  }
+}
+
+/**
+ * Race a promise against a timeout and always clear the timer once settled.
+ */
+async function raceWithTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number
+): Promise<T | "timeout"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<"timeout">((resolve) => {
+        timer = setTimeout(() => resolve("timeout"), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
 }
 
 export class JobManager {
@@ -254,10 +286,7 @@ export class JobManager {
       return this.toJobResult(task);
     }
 
-    const waitResult = await Promise.race([
-      donePromise,
-      new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), waitSec * 1000)),
-    ]);
+    const waitResult = await raceWithTimeout(donePromise, waitSec * 1000);
 
     if (waitResult === "timeout") {
       if (task.startedAtMs) {
@@ -364,12 +393,7 @@ export class JobManager {
         waitSeconds > 0 &&
         (live.meta.status === "queued" || live.meta.status === "running")
       ) {
-        const res = await Promise.race([
-          live.donePromise,
-          new Promise<"timeout">((resolve) =>
-            setTimeout(() => resolve("timeout"), waitSeconds * 1000)
-          ),
-        ]);
+        const res = await raceWithTimeout(live.donePromise, waitSeconds * 1000);
         if (res !== "timeout") return res;
       }
       if (live.startedAtMs && live.meta.status === "running") {
@@ -457,10 +481,7 @@ export class JobManager {
     }
 
     if (this.activeTask === live) {
-      const awaited = await Promise.race([
-        live.donePromise,
-        new Promise<"timeout">((resolve) => setTimeout(() => resolve("timeout"), 5000)),
-      ]);
+      const awaited = await raceWithTimeout(live.donePromise, 5000);
       if (awaited !== "timeout") {
         return awaited;
       }

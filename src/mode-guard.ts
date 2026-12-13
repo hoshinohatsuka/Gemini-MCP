@@ -119,3 +119,35 @@ export function verifyObservedMode(
 
   return { ok: true, mode: "task" };
 }
+
+export interface ObservedChipCandidate {
+  label: string;
+  inHeaderOrNav: boolean;
+}
+
+/**
+ * Filter active chip candidates collected from the DOM while retaining any
+ * mode- or forbidden-related chips even if rendered inside header/nav containers.
+ */
+export function filterObservedChips(
+  candidates: ObservedChipCandidate[],
+  selectors: Pick<SelectorsConfig, "chatModeLabels" | "taskModeLabels" | "chatForbiddenActiveLabels">
+): string[] {
+  const modeRelevantLabels = [
+    ...(selectors.chatModeLabels ?? ["对话", "Chat"]),
+    ...selectors.taskModeLabels,
+    ...selectors.chatForbiddenActiveLabels,
+  ];
+  const seen = new Set<string>();
+  const kept: string[] = [];
+  for (const cand of candidates) {
+    const label = cand.label.trim().replace(/\s+/g, " ");
+    if (!label || seen.has(label)) continue;
+    if (cand.inHeaderOrNav && !matchesAnyLabel(label, modeRelevantLabels)) {
+      continue;
+    }
+    seen.add(label);
+    kept.push(label);
+  }
+  return kept;
+}

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { matchesAnyLabel, validateRequestedMode, verifyObservedMode } from "../src/mode-guard.js";
+import {
+  filterObservedChips,
+  matchesAnyLabel,
+  validateRequestedMode,
+  verifyObservedMode,
+} from "../src/mode-guard.js";
 import { McpToolError } from "../src/types.js";
 
 const SELECTORS = {
@@ -93,5 +98,25 @@ describe("mode-guard", () => {
     assert.equal(verifyObservedMode("task", [], SELECTORS).ok, false);
     assert.equal(verifyObservedMode("task", ["Canvas"], SELECTORS).ok, false);
     assert.equal(verifyObservedMode("task", ["任务模式"], SELECTORS).ok, true);
+  });
+
+  it("retains mode/forbidden chips inside header/nav while dropping unrelated header/nav buttons", () => {
+    const filtered = filterObservedChips(
+      [
+        { label: "主菜单", inHeaderOrNav: true },
+        { label: "关闭边栏", inHeaderOrNav: true },
+        { label: "对话", inHeaderOrNav: true },
+        { label: "任务", inHeaderOrNav: true },
+        { label: "Deep Research", inHeaderOrNav: true },
+        { label: "Canvas", inHeaderOrNav: false },
+      ],
+      {
+        chatModeLabels: ["对话", "Chat"],
+        ...SELECTORS,
+      }
+    );
+
+    assert.deepEqual(filtered, ["对话", "任务", "Deep Research", "Canvas"]);
+    assert.equal(verifyObservedMode("chat", filtered, SELECTORS).ok, false);
   });
 });

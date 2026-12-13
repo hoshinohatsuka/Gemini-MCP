@@ -249,4 +249,62 @@ describe("bundle", () => {
       (err: unknown) => err instanceof McpToolError && err.code === "FILES_TOO_LARGE"
     );
   });
+
+  it("skips dangling symlinks/junctions gracefully instead of crashing directory scans", () => {
+    const targetDir = path.join(tmpRoot, "dangling-target");
+    const brokenLink = path.join(workspace, "broken-link");
+    fs.mkdirSync(targetDir, { recursive: true });
+    fs.symlinkSync(targetDir, brokenLink, process.platform === "win32" ? "junction" : "dir");
+    fs.rmdirSync(targetDir);
+    fs.writeFileSync(path.join(workspace, "ok.ts"), "export const ok = true;\n", "utf8");
+
+    const res = prepareUploads({
+      directories: ["."],
+      baseDir: workspace,
+      strategy: "auto",
+      includeLineNumbers: false,
+      truncateLargeFiles: false,
+      artifactDir,
+      config: baseConfig,
+    });
+
+    assert.deepEqual(
+      res.files.map((f) => f.path),
+      ["ok.ts"]
+    );
+    assert.ok(
+      res.skipped_files.some((s) => s.path === "broken-link" && s.reason === "skipped_unreadable")
+    );
+  });
+
+  it("canonicalizes symlinked/junction allowedRoots consistently for nested directories", () => {
+    const workspaceLink = path.join(tmpRoot, "workspace-link");
+    fs.symlinkSync(workspace, workspaceLink, process.platform === "win32" ? "junction" : "dir");
+    fs.mkdirSync(path.join(workspace, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, "nested", "inside.ts"), "export const inside = 1;\n", "utf8");
+
+    const restrictedConfig: AppConfig = {
+      ...baseConfig,
+      allowedRoots: [workspaceLink],
+    };
+
+    const res = prepareUploads({
+      directories: ["."],
+      baseDir: workspace,
+      strategy: "auto",
+      includeLineNumbers: false,
+      truncateLargeFiles: false,
+      artifactDir,
+      config: restrictedConfig,
+    });
+
+    assert.deepEqual(
+      res.files.map((f) => f.path),
+      ["nested/inside.ts"]
+    );
+    assert.equal(
+      res.skipped_files.some((s) => s.reason === "skipped_out_of_bounds"),
+      false
+    );
+  });
 });

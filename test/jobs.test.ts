@@ -154,4 +154,19 @@ describe("JobManager", () => {
       (err: unknown) => err instanceof McpToolError && err.code === "RATE_LIMITED_LOCAL"
     );
   });
+
+  it("clears long wait_seconds timeouts cleanly when rapid sequential jobs finish early", async () => {
+    const driver = new FakeDriver(config, {
+      behavior: "fast",
+      delayMs: 5,
+      replyMarkdown: "## 结论\n\nFast clean completion.",
+    });
+    const manager = new JobManager(config, driver, createLogger(homeDir));
+
+    const r1 = await manager.submit(makeBaseInput({ wait_seconds: 60 }));
+    const r2 = await manager.submit(makeBaseInput({ wait_seconds: 60 }));
+    assert.equal(r1.status, "done");
+    assert.equal(r2.status, "done");
+    assert.notEqual(r1.job_id, r2.job_id);
+  });
 });

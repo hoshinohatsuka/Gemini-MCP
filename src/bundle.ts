@@ -119,13 +119,19 @@ function isPathInside(childPath: string, parentPath: string): boolean {
   return child.startsWith(parentWithSep);
 }
 
-function assertAllowedByRoots(realPath: string, allowedRoots: string[]): void {
-  if (allowedRoots.length === 0) return;
-  const ok = allowedRoots.some((root) => {
-    const resolvedRoot = fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root);
-    return isPathInside(realPath, resolvedRoot);
-  });
-  if (!ok) {
+function resolveAllowedRoots(allowedRoots: string[]): string[] {
+  return allowedRoots.map((root) =>
+    fs.existsSync(root) ? fs.realpathSync(root) : path.resolve(root)
+  );
+}
+
+function isInsideAllowedRoots(realPath: string, resolvedAllowedRoots: string[]): boolean {
+  if (resolvedAllowedRoots.length === 0) return true;
+  return resolvedAllowedRoots.some((resolvedRoot) => isPathInside(realPath, resolvedRoot));
+}
+
+function assertAllowedByRoots(realPath: string, resolvedAllowedRoots: string[]): void {
+  if (!isInsideAllowedRoots(realPath, resolvedAllowedRoots)) {
     throw new McpToolError(
       "PATH_OUT_OF_BOUNDS",
       `Path "${realPath}" is outside configured GEMINI_ALLOWED_ROOTS.`,
@@ -311,6 +317,7 @@ export function prepareUploads(options: {
   const baseDir = path.resolve(options.baseDir ?? process.cwd());
   const hasExplicitBaseDir = Boolean(options.baseDir);
   const baseRealPath = fs.existsSync(baseDir) ? fs.realpathSync(baseDir) : baseDir;
+  const resolvedAllowedRoots = resolveAllowedRoots(options.config.allowedRoots);
   const skipDirSet = new Set(options.config.upload.skipDirectories.map((d) => d.toLowerCase()));
   const mediaExtSet = new Set(options.config.upload.nativeMediaExtensions.map((e) => e.toLowerCase()));
   const friendlyTextExtSet = new Set(
@@ -338,7 +345,7 @@ export function prepareUploads(options: {
       throw new McpToolError("INVALID_INPUT", `Path does not exist: ${resolved}`);
     }
     const real = fs.realpathSync(resolved);
-    assertAllowedByRoots(real, options.config.allowedRoots);
+    assertAllowedByRoots(real, resolvedAllowedRoots);
     return { abs: resolved, real };
   };
 
@@ -381,19 +388,28 @@ export function prepareUploads(options: {
       if (visitedDirs.has(normDir)) return;
       visitedDirs.add(normDir);
 
-      const entries = fs.readdirSync(currentAbs, { withFileTypes: true }).sort((a, b) =>
-        a.name.localeCompare(b.name)
-      );
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(currentAbs, { withFileTypes: true }).sort((a, b) =>
+          a.name.localeCompare(b.name)
+        );
+      } catch {
+        skippedFiles.push({ path: toPosixRelative(currentAbs, baseDir), reason: "skipped_unreadable" });
+        return;
+      }
 
       for (const entry of entries) {
         const entryAbs = path.join(currentAbs, entry.name);
         if (entry.isDirectory()) {
           if (skipDirSet.has(entry.name.toLowerCase())) continue;
-          const entryReal = fs.realpathSync(entryAbs);
-          if (
-            options.config.allowedRoots.length > 0 &&
-            !options.config.allowedRoots.some((r) => isPathInside(entryReal, path.resolve(r)))
-          ) {
+          let entryReal: string;
+          try {
+            entryReal = fs.realpathSync(entryAbs);
+          } catch {
+            skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_unreadable" });
+            continue;
+          }
+          if (!isInsideAllowedRoots(entryReal, resolvedAllowedRoots)) {
             skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_out_of_bounds" });
             continue;
           }
@@ -405,9 +421,10 @@ export function prepareUploads(options: {
           continue;
         }
 
-        const entryReal = fs.realpathSync(entryAbs);
+        let entryReal: string;
         let entryStat: fs.Stats;
         try {
+          entryReal = fs.realpathSync(entryAbs);
           entryStat = fs.statSync(entryReal);
         } catch {
           skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_unreadable" });
@@ -416,6 +433,10 @@ export function prepareUploads(options: {
 
         if (entryStat.isDirectory()) {
           if (skipDirSet.has(entry.name.toLowerCase())) continue;
+          if (!isInsideAllowedRoots(entryReal, resolvedAllowedRoots)) {
+            skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_out_of_bounds" });
+            continue;
+          }
           if (hasExplicitBaseDir && !isPathInside(entryReal, baseRealPath)) {
             skippedFiles.push({ path: toPosixRelative(entryAbs, baseDir), reason: "skipped_out_of_bounds" });
             continue;
@@ -427,12 +448,7 @@ export function prepareUploads(options: {
         if (!entryStat.isFile()) continue;
 
         const display = toPosixRelative(entryAbs, baseDir);
-        if (
-          options.config.allowedRoots.length > 0 &&
-          !options.config.allowedRoots.some((r) =>
-            isPathInside(entryReal, fs.existsSync(r) ? fs.realpathSync(r) : path.resolve(r))
-          )
-        ) {
+        if (!isInsideAllowedRoots(entryReal, resolvedAllowedRoots)) {
           skippedFiles.push({ path: display, reason: "skipped_out_of_bounds" });
           continue;
         }
