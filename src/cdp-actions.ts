@@ -28,6 +28,22 @@ export function assertConnected(browser: Browser, page: Page): void {
   }
 }
 
+async function throwIfAuthOrCaptcha(page: Page, selectors: SelectorsConfig): Promise<void> {
+  const gate = await detectAuthOrCaptcha(page, selectors);
+  if (gate === "human_verification_required") {
+    throw new McpToolError(
+      "HUMAN_VERIFICATION_REQUIRED",
+      "Human verification / CAPTCHA detected on Gemini Web. Stopping immediately without bypassing.",
+      { hint: "Complete the verification manually in the visible Chrome window, then retry." }
+    );
+  }
+  if (gate === "login_required") {
+    throw new McpToolError("LOGIN_REQUIRED", "Gemini Web requires Google sign-in.", {
+      hint: "Sign in manually in the visible Chrome window, then retry.",
+    });
+  }
+}
+
 export async function assertReadyAndLoggedIn(
   browser: Browser,
   page: Page,
@@ -36,19 +52,7 @@ export async function assertReadyAndLoggedIn(
   const deadline = Date.now() + 20000;
   while (Date.now() < deadline) {
     assertConnected(browser, page);
-    const gate = await detectAuthOrCaptcha(page, selectors);
-    if (gate === "human_verification_required") {
-      throw new McpToolError(
-        "HUMAN_VERIFICATION_REQUIRED",
-        "Human verification / CAPTCHA detected on Gemini Web. Stopping immediately without bypassing.",
-        { hint: "Complete the verification manually in the visible Chrome window, then retry." }
-      );
-    }
-    if (gate === "login_required") {
-      throw new McpToolError("LOGIN_REQUIRED", "Gemini Web requires Google sign-in.", {
-        hint: "Sign in manually in the visible Chrome window, then retry.",
-      });
-    }
+    await throwIfAuthOrCaptcha(page, selectors);
 
     const composer = await firstVisible(page, selectors.composer);
     if (composer) {
@@ -434,6 +438,51 @@ export async function prepareConversationPage(
   }
 }
 
+const BENIGN_DISMISS_PATTERN =
+  /^(知道了|好的|关闭|不用了|跳过|暂不|got it|dismiss|close|no thanks|not now|skip)$/i;
+
+async function clickBenignOverlayDismissButton(page: Page): Promise<boolean> {
+  const buttons = page.locator(".cdk-overlay-container button");
+  const count = await buttons.count().catch(() => 0);
+  for (let i = 0; i < count; i++) {
+    const btn = buttons.nth(i);
+    if (!(await btn.isVisible().catch(() => false))) continue;
+    const text = ((await btn.innerText().catch(() => "")) || "").trim();
+    const aria = ((await btn.getAttribute("aria-label").catch(() => "")) || "").trim();
+    if (BENIGN_DISMISS_PATTERN.test(text) || BENIGN_DISMISS_PATTERN.test(aria)) {
+      await btn.click({ timeout: 2000 }).catch(() => {});
+      await sleep(200);
+      return true;
+    }
+  }
+  return false;
+}
+
+async function focusComposerSafely(params: {
+  page: Page;
+  composer: Locator;
+  selectors: SelectorsConfig;
+  logger?: Logger;
+}): Promise<void> {
+  const { page, composer, selectors, logger } = params;
+  try {
+    await composer.click({ timeout: 3000 });
+    return;
+  } catch {
+    await throwIfAuthOrCaptcha(page, selectors);
+    logger?.warn("focusComposerSafely: composer click intercepted; dismissing benign overlay");
+    await page.keyboard.press("Escape").catch(() => {});
+    await sleep(200);
+    await clickBenignOverlayDismissButton(page);
+    try {
+      await composer.click({ timeout: 3000 });
+    } catch {
+      await throwIfAuthOrCaptcha(page, selectors);
+      await composer.focus({ timeout: 2000 });
+    }
+  }
+}
+
 export async function clearDraftOrFail(params: {
   page: Page;
   composer: Locator;
@@ -455,7 +504,7 @@ export async function clearDraftOrFail(params: {
       }
     );
   }
-  await composer.click();
+  await focusComposerSafely({ page, composer, selectors });
   await page.keyboard.press("Control+A").catch(() => {});
   await page.keyboard.press("Backspace").catch(() => {});
 }
@@ -471,7 +520,7 @@ export async function insertPromptAndConfirmSend(params: {
   logger: Logger;
 }): Promise<number> {
   const { browser, page, composer, finalPrompt, artifactDir, jobId, config, logger } = params;
-  await composer.click({ timeout: 5000 });
+  await focusComposerSafely({ page, composer, selectors: config.selectors, logger });
   await page.keyboard.insertText(finalPrompt);
   await sleep(250);
   let currentText = (await composer.innerText().catch(() => "")).trim();
