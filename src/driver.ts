@@ -1,4 +1,9 @@
-import { InspectReport, JobError, Mode, StatusReport } from "./types.js";
+import { InspectReport, JobError, JobPhase, Mode, StatusReport } from "./types.js";
+
+export type DriverProgressEvent =
+  | { kind: "phase"; phase: JobPhase; detail?: string }
+  | { kind: "text"; markdown: string; incomplete?: boolean }
+  | { kind: "warning"; message: string };
 
 export interface ExecuteSendRequest {
   jobId: string;
@@ -16,6 +21,7 @@ export interface ExecuteSendRequest {
 export interface ExecuteSendHooks {
   isCanceled: () => boolean;
   onConversationUrl: (url: string) => void;
+  onProgress?: (event: DriverProgressEvent) => void;
 }
 
 export interface ExecuteSendOutcome {

@@ -3,7 +3,8 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { AppConfig, McpToolError } from "./types.js";
+import { acquireStartupGate } from "./startup-gate.js";
+import { AppConfig, Logger, McpToolError } from "./types.js";
 
 export type BrowserChannel = "chrome" | "msedge";
 
@@ -189,6 +190,7 @@ export async function ensureChromeRunning(
     waitSeconds: number;
     browser?: "chrome" | "edge";
     userDataDirOverride?: string;
+    logger?: Logger;
   }
 ): Promise<{ alreadyRunning: boolean; cdpUrl: string; browser?: string; mode: "channel" | "http" }> {
   const trimmed = config.cdpUrl.trim();
@@ -250,54 +252,76 @@ export async function ensureChromeRunning(
   }
 
   const port = parsed.port || (parsed.protocol === "https:" ? "443" : "9222");
-  if (await checkTcpPort("127.0.0.1", Number(port), 500)) {
-    throw new McpToolError(
-      "CDP_UNREACHABLE",
-      `Port ${port} on 127.0.0.1 is already in use by another process that does not serve HTTP CDP /json/version (for example, daily Chrome's chrome://inspect/#remote-debugging toggle).`,
-      {
-        hint: `Uncheck "Allow remote debugging for this browser instance" in daily Chrome to free port ${port}, or set GEMINI_CDP_URL to another port (such as http://127.0.0.1:9223), then retry.`,
-      }
-    );
-  }
-  const exe = findBrowserExecutable(options.browser ?? "chrome");
-  fs.mkdirSync(config.chromeProfileDir, { recursive: true });
+  const gate = await acquireStartupGate({
+    lockRoot: path.join(config.homeDir, "locks"),
+    key: `port-${port}`,
+    holdTimeoutMs: 15_000,
+    waitTimeoutMs: Math.max(5_000, options.waitSeconds * 1000),
+    onWarn: (message) => options.logger?.warn(message),
+  });
 
-  const child = spawn(
-    exe,
-    [
-      `--remote-debugging-port=${port}`,
-      `--user-data-dir=${config.chromeProfileDir}`,
-      "--no-first-run",
-      "--no-default-browser-check",
-      config.baseUrl,
-    ],
-    {
-      detached: true,
-      stdio: "ignore",
-      windowsHide: false,
-    }
-  );
-  child.unref();
-
-  const deadline = Date.now() + Math.max(3, options.waitSeconds) * 1000;
-  while (Date.now() < deadline) {
-    const check = await probeCdp(effectiveEndpoint, 1200);
-    if (check.reachable) {
+  try {
+    const recheck = await probeCdp(effectiveEndpoint, 1200);
+    if (recheck.reachable) {
       return {
-        alreadyRunning: false,
+        alreadyRunning: true,
         cdpUrl: effectiveEndpoint,
-        browser: check.browser,
+        browser: recheck.browser,
         mode: "http",
       };
     }
-    await new Promise((resolve) => setTimeout(resolve, 400));
-  }
 
-  throw new McpToolError(
-    "CDP_UNREACHABLE",
-    `Launched ${options.browser ?? "chrome"} but CDP did not respond at ${effectiveEndpoint} within ${options.waitSeconds}s.`,
-    {
-      hint: "Check whether another process owns the port or run scripts/launch-chrome.cmd interactively.",
+    if (await checkTcpPort("127.0.0.1", Number(port), 500)) {
+      throw new McpToolError(
+        "CDP_UNREACHABLE",
+        `Port ${port} on 127.0.0.1 is already in use by another process that does not serve HTTP CDP /json/version (for example, daily Chrome's chrome://inspect/#remote-debugging toggle).`,
+        {
+          hint: `Uncheck "Allow remote debugging for this browser instance" in daily Chrome to free port ${port}, or set GEMINI_CDP_URL to another port (such as http://127.0.0.1:9223), then retry.`,
+        }
+      );
     }
-  );
+    const exe = findBrowserExecutable(options.browser ?? "chrome");
+    fs.mkdirSync(config.chromeProfileDir, { recursive: true });
+
+    const child = spawn(
+      exe,
+      [
+        `--remote-debugging-port=${port}`,
+        `--user-data-dir=${config.chromeProfileDir}`,
+        "--no-first-run",
+        "--no-default-browser-check",
+        config.baseUrl,
+      ],
+      {
+        detached: true,
+        stdio: "ignore",
+        windowsHide: false,
+      }
+    );
+    child.unref();
+
+    const deadline = Date.now() + Math.max(3, options.waitSeconds) * 1000;
+    while (Date.now() < deadline) {
+      const check = await probeCdp(effectiveEndpoint, 1200);
+      if (check.reachable) {
+        return {
+          alreadyRunning: false,
+          cdpUrl: effectiveEndpoint,
+          browser: check.browser,
+          mode: "http",
+        };
+      }
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+
+    throw new McpToolError(
+      "CDP_UNREACHABLE",
+      `Launched ${options.browser ?? "chrome"} but CDP did not respond at ${effectiveEndpoint} within ${options.waitSeconds}s.`,
+      {
+        hint: "Check whether another process owns the port or run scripts/launch-chrome.cmd interactively.",
+      }
+    );
+  } finally {
+    await gate.release();
+  }
 }

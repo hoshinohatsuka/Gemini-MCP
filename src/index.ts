@@ -7,6 +7,16 @@ import { FakeDriver } from "./fake-driver.js";
 import { JobManager } from "./jobs.js";
 import { registerTools } from "./tools.js";
 
+const SERVER_INSTRUCTIONS = [
+  "Workflow for delegating planning, architecture reviews, and QA to Gemini Web:",
+  "1. Check readiness with gemini_status first; if Chrome CDP is unreachable, call gemini_open(start_if_needed=true).",
+  "2. Hard rule: intent='plan', 'architecture', and 'review' are strictly locked to mode='chat'. Never pass mode='task' for those intents.",
+  "3. Attach workspace context via files / directories (and set base_dir when using relative paths). Omit `model` unless the user explicitly names one.",
+  "4. If gemini_send returns status 'pending' or 'queued', do NOT re-submit gemini_send; wait with gemini_result(job_id, wait_seconds=30) or pass observe_only=true for a bounded <=8 KiB progress snapshot.",
+  "5. Reuse conversation_url (or reuse_current=true) for follow-up turns in the same thread.",
+  "6. Never attempt to bypass LOGIN_REQUIRED or HUMAN_VERIFICATION_REQUIRED; when needs_user_action or recovery.requires_user_action is true, ask the user to sign in or finish verification in the visible Chrome window.",
+].join(" ");
+
 async function main(): Promise<void> {
   const config = loadConfig();
   ensureRuntimeDirs(config.homeDir);
@@ -19,10 +29,15 @@ async function main(): Promise<void> {
 
   const jobs = new JobManager(config, driver, logger);
 
-  const server = new McpServer({
-    name: "gemini-web",
-    version: "0.1.0",
-  });
+  const server = new McpServer(
+    {
+      name: "gemini-web",
+      version: "0.1.0",
+    },
+    {
+      instructions: SERVER_INSTRUCTIONS,
+    }
+  );
 
   registerTools(server, { config, driver, jobs, logger });
 

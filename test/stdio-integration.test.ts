@@ -116,6 +116,9 @@ describe("stdio MCP integration", () => {
         clientInfo: { name: "test-client", version: "0.0.1" },
       });
       assert.ok(initRes.result);
+      assert.equal(typeof initRes.result.instructions, "string");
+      assert.ok((initRes.result.instructions as string).includes("gemini_result"));
+      assert.ok((initRes.result.instructions as string).includes("chat"));
 
       client.notify("notifications/initialized");
 
@@ -170,6 +173,134 @@ describe("stdio MCP integration", () => {
       assert.equal(fetchJson.job_id, sendJson.job_id);
     } finally {
       await client.close();
+    }
+  });
+
+  it("streams <=8 KiB progress snapshots on pending and observe_only calls and completes cleanly", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const entry = path.resolve(here, "..", "src", "index.js");
+
+    const slowHome = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-mcp-stdio-slow-"));
+    const client = createLineRpcClient(entry, {
+      GEMINI_DRIVER: "fake",
+      GEMINI_MCP_HOME: slowHome,
+      GEMINI_FAKE_SCENARIO: JSON.stringify({
+        behavior: "slow",
+        delayMs: 300,
+        partialMarkdown: "## Working\n\nStreaming partial chunk",
+        replyMarkdown: "## 结论\n\nSlow stdio job finished cleanly.",
+      }),
+    });
+
+    try {
+      await client.request(1, "initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "0.0.1" },
+      });
+      client.notify("notifications/initialized");
+
+      const sendRes = await client.request(2, "tools/call", {
+        name: "gemini_send",
+        arguments: {
+          prompt: "Draft a slow plan",
+          intent: "plan",
+          mode: "chat",
+          wait_seconds: 0,
+        },
+      });
+      const sendText = ((sendRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
+      const sendJson = JSON.parse(sendText) as {
+        status: string;
+        job_id: string;
+        progress?: Record<string, unknown>;
+        recovery?: { action_required: string };
+      };
+      assert.ok(sendJson.status === "queued" || sendJson.status === "pending");
+      assert.ok(sendJson.progress);
+      assert.ok(Buffer.byteLength(JSON.stringify(sendJson.progress), "utf8") <= 8192);
+      assert.equal(sendJson.recovery?.action_required, "poll_result");
+
+      await new Promise((resolve) => setTimeout(resolve, 60));
+
+      const obsRes = await client.request(3, "tools/call", {
+        name: "gemini_result",
+        arguments: { job_id: sendJson.job_id, observe_only: true },
+      });
+      const obsText = ((obsRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
+      const obsJson = JSON.parse(obsText) as {
+        status: string;
+        response_markdown?: string;
+        progress?: Record<string, unknown>;
+      };
+      assert.equal(obsJson.response_markdown, undefined);
+      assert.ok(obsJson.progress);
+      assert.ok(Buffer.byteLength(JSON.stringify(obsJson.progress), "utf8") <= 8192);
+
+      const finalRes = await client.request(4, "tools/call", {
+        name: "gemini_result",
+        arguments: { job_id: sendJson.job_id, wait_seconds: 5 },
+      });
+      const finalText = ((finalRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
+      const finalJson = JSON.parse(finalText) as {
+        status: string;
+        response_markdown?: string;
+      };
+      assert.equal(finalJson.status, "done");
+      assert.equal(finalJson.response_markdown, "## 结论\n\nSlow stdio job finished cleanly.");
+    } finally {
+      await client.close();
+      fs.rmSync(slowHome, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces needs_user_action and structured recovery when login is required", async () => {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const entry = path.resolve(here, "..", "src", "index.js");
+
+    const loginHome = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-mcp-stdio-login-"));
+    const client = createLineRpcClient(entry, {
+      GEMINI_DRIVER: "fake",
+      GEMINI_MCP_HOME: loginHome,
+      GEMINI_FAKE_SCENARIO: JSON.stringify({
+        behavior: "login_required",
+      }),
+    });
+
+    try {
+      await client.request(1, "initialize", {
+        protocolVersion: "2024-11-05",
+        capabilities: {},
+        clientInfo: { name: "test-client", version: "0.0.1" },
+      });
+      client.notify("notifications/initialized");
+
+      const sendRes = await client.request(2, "tools/call", {
+        name: "gemini_send",
+        arguments: {
+          prompt: "Draft a plan",
+          intent: "plan",
+          mode: "chat",
+          wait_seconds: 5,
+        },
+      });
+      assert.notEqual(sendRes.result?.isError, true);
+      const sendText = ((sendRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
+      const sendJson = JSON.parse(sendText) as {
+        status: string;
+        needs_user_action?: string;
+        error?: { code: string };
+        recovery?: { action_required: string; requires_user_action: boolean; next_tool: string };
+      };
+      assert.equal(sendJson.status, "attention");
+      assert.equal(sendJson.error?.code, "LOGIN_REQUIRED");
+      assert.equal(sendJson.needs_user_action, "login_required");
+      assert.equal(sendJson.recovery?.action_required, "user_login");
+      assert.equal(sendJson.recovery?.requires_user_action, true);
+      assert.equal(sendJson.recovery?.next_tool, "gemini_status");
+    } finally {
+      await client.close();
+      fs.rmSync(loginHome, { recursive: true, force: true });
     }
   });
 });

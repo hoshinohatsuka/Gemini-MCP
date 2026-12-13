@@ -5,11 +5,25 @@ import { prepareUploads } from "./bundle.js";
 import { ensureRuntimeDirs } from "./config.js";
 import { BrowserDriver } from "./driver.js";
 import { buildPromptEnvelope } from "./envelope.js";
+import {
+  getErrorCode,
+  readTextRetryAsync,
+  rmRetryAsync,
+  writeFileAtomicAsync,
+} from "./fs-utils.js";
 import { validateRequestedMode } from "./mode-guard.js";
+import {
+  boundSnapshot,
+  buildRecoveryHint,
+  JobProgressTracker,
+} from "./observation.js";
 import {
   AppConfig,
   JobMeta,
+  JobProgressSnapshot,
   JobResult,
+  JobStatus,
+  JobStatusSentinel,
   Logger,
   McpToolError,
   SendInput,
@@ -17,6 +31,50 @@ import {
 } from "./types.js";
 
 const JOB_ID_PATTERN = /^[0-9]{8}-[0-9]{6}-[a-f0-9]{6}$/;
+const TERMINAL_JOB_STATUSES = new Set(["done", "attention", "failed", "canceled", "incomplete"]);
+
+function isAttentionErrorCode(code: string | undefined): boolean {
+  return code === "LOGIN_REQUIRED" || code === "HUMAN_VERIFICATION_REQUIRED";
+}
+
+function sliceUtf8CodePointSafe(text: string, maxBytes: number): string {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.length <= maxBytes) return text;
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return buf.subarray(0, end).toString("utf8");
+}
+
+function applyInlineResponseCap(
+  markdown: string | undefined,
+  artifactDir: string,
+  maxInlineBytes: number
+): {
+  response_markdown?: string;
+  response_file?: string;
+  response_truncated?: boolean;
+} {
+  if (!markdown) return {};
+  const responseFile = path.join(artifactDir, "response.md");
+  const totalBytes = Buffer.byteLength(markdown, "utf8");
+  if (maxInlineBytes <= 0 || totalBytes <= maxInlineBytes) {
+    return {
+      response_markdown: markdown,
+      response_file: responseFile,
+    };
+  }
+  const footer = `\n\n---\n[Truncated inline response at ${maxInlineBytes} bytes (total ${totalBytes} bytes). Full reply saved at: ${responseFile}]`;
+  const footerBytes = Buffer.byteLength(footer, "utf8");
+  const bodyBudget = Math.max(0, maxInlineBytes - footerBytes);
+  const bodySlice = sliceUtf8CodePointSafe(markdown, bodyBudget);
+  return {
+    response_markdown: `${bodySlice}${footer}`,
+    response_file: responseFile,
+    response_truncated: true,
+  };
+}
 
 interface ActiveTask {
   meta: JobMeta;
@@ -30,6 +88,9 @@ interface ActiveTask {
   responseMarkdown?: string;
   enqueuedAtMs: number;
   startedAtMs?: number;
+  progress: JobProgressTracker;
+  lastProgressPersistMs: number;
+  persistChain: Promise<void>;
   donePromise: Promise<JobResult>;
   resolveDone: (res: JobResult) => void;
 }
@@ -41,22 +102,6 @@ function generateJobId(): string {
   const timePart = `${pad(now.getHours())}${pad(now.getMinutes())}${pad(now.getSeconds())}`;
   const rand = crypto.randomBytes(3).toString("hex");
   return `${datePart}-${timePart}-${rand}`;
-}
-
-function writeFileAtomic(targetPath: string, content: string): void {
-  const rand = crypto.randomBytes(4).toString("hex");
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${rand}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, content, "utf8");
-    fs.renameSync(tmpPath, targetPath);
-  } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      // Best-effort cleanup.
-    }
-    throw err;
-  }
 }
 
 /**
@@ -108,17 +153,228 @@ export class JobManager {
     };
   }
 
-  private persistMeta(meta: JobMeta): void {
-    meta.updated_at = new Date().toISOString();
-    writeFileAtomic(path.join(meta.artifact_dir, "meta.json"), JSON.stringify(meta, null, 2));
+  private async persistMetaAsync(meta: JobMeta): Promise<void> {
+    const snapshot = structuredClone(meta);
+    snapshot.updated_at = new Date().toISOString();
+    meta.updated_at = snapshot.updated_at;
+    await writeFileAtomicAsync(
+      path.join(snapshot.artifact_dir, "meta.json"),
+      JSON.stringify(snapshot, null, 2)
+    );
   }
 
-  private persistResponse(artifactDir: string, markdown: string): void {
-    writeFileAtomic(path.join(artifactDir, "response.md"), markdown);
+  private async persistResponseAsync(artifactDir: string, markdown: string): Promise<void> {
+    await writeFileAtomicAsync(path.join(artifactDir, "response.md"), markdown);
   }
 
-  private toJobResult(task: ActiveTask): JobResult {
-    const publicStatus = task.meta.status === "running" ? "pending" : task.meta.status;
+  private async persistStatusSentinelAsync(
+    artifactDir: string,
+    sentinel: JobStatusSentinel
+  ): Promise<void> {
+    await writeFileAtomicAsync(
+      path.join(artifactDir, "status.json"),
+      JSON.stringify(sentinel, null, 2)
+    );
+  }
+
+  private async persistProgressAsync(
+    artifactDir: string,
+    snapshot: JobProgressSnapshot
+  ): Promise<void> {
+    await writeFileAtomicAsync(
+      path.join(artifactDir, "progress.json"),
+      JSON.stringify(snapshot, null, 2)
+    );
+  }
+
+  private persistProgressThrottled(task: ActiveTask, immediate: boolean): void {
+    const now = Date.now();
+    if (!immediate && now - task.lastProgressPersistMs < 1500) {
+      return;
+    }
+    task.lastProgressPersistMs = now;
+    const snap = task.progress.snapshot(now);
+    this.enqueuePersist(task, () => this.persistProgressAsync(task.meta.artifact_dir, snap));
+  }
+
+  private enqueuePersist(task: ActiveTask, op: () => Promise<void>): void {
+    task.persistChain = task.persistChain
+      .then(op)
+      .catch((err) => {
+        this.logger.warn("Background job persist failed", {
+          job_id: task.meta.job_id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+  }
+
+  private async persistTerminalCommit(task: ActiveTask): Promise<void> {
+    await task.persistChain;
+    const artifactDir = task.meta.artifact_dir;
+    const terminalPhase =
+      task.meta.status === "failed" &&
+      (task.meta.error?.code === "LOGIN_REQUIRED" ||
+        task.meta.error?.code === "HUMAN_VERIFICATION_REQUIRED")
+        ? "attention"
+        : task.meta.status === "running" || task.meta.status === "pending"
+          ? "extracting"
+          : task.meta.status;
+    if (task.responseMarkdown) {
+      task.progress.updateLatestText(
+        task.responseMarkdown,
+        task.meta.status !== "done"
+      );
+    }
+    if (task.meta.error?.message) {
+      task.progress.warn(task.meta.error.message);
+    }
+    task.progress.setPhase(
+      terminalPhase,
+      task.meta.error?.code
+    );
+    await this.persistProgressAsync(artifactDir, task.progress.snapshot());
+    if (task.responseMarkdown) {
+      await this.persistResponseAsync(artifactDir, task.responseMarkdown);
+    }
+    const status = task.meta.status;
+    if (
+      status === "done" ||
+      status === "attention" ||
+      status === "failed" ||
+      status === "canceled" ||
+      status === "incomplete"
+    ) {
+      const sentinel: JobStatusSentinel = {
+        status,
+        finished_at: task.meta.finished_at ?? new Date().toISOString(),
+        ...(task.meta.conversation_url
+          ? { conversation_url: task.meta.conversation_url }
+          : {}),
+        ...(task.meta.mode_verified ? { mode_verified: task.meta.mode_verified } : {}),
+        ...(task.meta.model_label ? { model_label: task.meta.model_label } : {}),
+        warnings: [...task.meta.warnings],
+        ...(task.meta.error ? { error: task.meta.error } : {}),
+      };
+      await this.persistStatusSentinelAsync(artifactDir, sentinel);
+    }
+    await this.persistMetaAsync(task.meta);
+    await this.pruneOldRunsAsync().catch((err) => {
+      this.logger.warn("Failed to prune old runs", {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  }
+
+  private async pruneOldRunsAsync(): Promise<void> {
+    const maxRetained = this.config.limits.maxRetainedRuns ?? 50;
+    if (maxRetained <= 0) return;
+
+    const entries = await fs.promises
+      .readdir(this.runsDir, { withFileTypes: true })
+      .catch(() => [] as fs.Dirent[]);
+
+    const activeIds = new Set<string>();
+    if (
+      this.activeTask &&
+      (this.activeTask.meta.status === "queued" || this.activeTask.meta.status === "running")
+    ) {
+      activeIds.add(this.activeTask.meta.job_id);
+    }
+    for (const queued of this.queue) {
+      activeIds.add(queued.meta.job_id);
+    }
+    for (const [id, live] of this.liveTasks) {
+      if (live.meta.status === "queued" || live.meta.status === "running") {
+        activeIds.add(id);
+      }
+    }
+
+    const terminalRuns: Array<{ jobId: string; dirPath: string; completedMs: number }> = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !JOB_ID_PATTERN.test(entry.name)) continue;
+      const jobId = entry.name;
+      if (activeIds.has(jobId)) continue;
+
+      const dirPath = path.join(this.runsDir, jobId);
+      const statusPath = path.join(dirPath, "status.json");
+      const metaPath = path.join(dirPath, "meta.json");
+
+      let terminalStatus: string | undefined;
+      let timestampStr: string | undefined;
+
+      try {
+        const sentinel = JSON.parse(await readTextRetryAsync(statusPath)) as Partial<JobStatusSentinel>;
+        terminalStatus = sentinel.status;
+        timestampStr = sentinel.finished_at;
+      } catch {
+        // Fall back to meta.json if sentinel is missing or unreadable.
+      }
+
+      if (!terminalStatus) {
+        try {
+          const meta = JSON.parse(await readTextRetryAsync(metaPath)) as Partial<JobMeta>;
+          terminalStatus = meta.status;
+          timestampStr = meta.finished_at ?? meta.updated_at ?? meta.created_at;
+        } catch {
+          continue;
+        }
+      }
+
+      if (!terminalStatus || !TERMINAL_JOB_STATUSES.has(terminalStatus)) {
+        continue;
+      }
+
+      let completedMs = timestampStr ? Date.parse(timestampStr) : Number.NaN;
+      if (!Number.isFinite(completedMs)) {
+        const stat = await fs.promises.stat(dirPath).catch(() => null);
+        completedMs = stat?.mtimeMs ?? 0;
+      }
+      terminalRuns.push({ jobId, dirPath, completedMs });
+    }
+
+    if (terminalRuns.length <= maxRetained) return;
+
+    terminalRuns.sort(
+      (a, b) => a.completedMs - b.completedMs || a.jobId.localeCompare(b.jobId)
+    );
+    const evictable = terminalRuns.slice(0, terminalRuns.length - maxRetained);
+    for (const old of evictable) {
+      await rmRetryAsync(old.dirPath);
+      this.liveTasks.delete(old.jobId);
+    }
+  }
+
+  private toJobResult(
+    task: ActiveTask,
+    options?: { observeOnly?: boolean }
+  ): JobResult {
+    const publicStatus: JobStatus =
+      task.meta.status === "running" ? "pending" : task.meta.status;
+    const needsUserAction =
+      task.meta.error?.code === "LOGIN_REQUIRED"
+        ? ("login_required" as const)
+        : task.meta.error?.code === "HUMAN_VERIFICATION_REQUIRED"
+          ? ("human_verification_required" as const)
+          : undefined;
+    const recovery = buildRecoveryHint({
+      status: publicStatus,
+      error: task.meta.error,
+      conversationUrl: task.meta.conversation_url,
+    });
+    const includeProgress =
+      Boolean(options?.observeOnly) ||
+      publicStatus === "queued" ||
+      publicStatus === "pending" ||
+      publicStatus === "incomplete";
+
+    const inlineResponse = options?.observeOnly
+      ? {}
+      : applyInlineResponseCap(
+          task.responseMarkdown,
+          task.meta.artifact_dir,
+          this.config.limits.maxInlineResponseBytes ?? 262144
+        );
+
     return {
       status: publicStatus,
       job_id: task.meta.job_id,
@@ -128,10 +384,13 @@ export class JobManager {
       mode_requested: task.meta.mode_requested,
       ...(task.meta.mode_verified ? { mode_verified: task.meta.mode_verified } : {}),
       ...(task.meta.model_label ? { model_label: task.meta.model_label } : {}),
+      ...(needsUserAction ? { needs_user_action: needsUserAction } : {}),
       upload_summary: task.meta.upload_summary,
       files: task.meta.files,
       skipped_files: task.meta.skipped_files,
-      ...(task.responseMarkdown ? { response_markdown: task.responseMarkdown } : {}),
+      ...inlineResponse,
+      ...(includeProgress ? { progress: task.progress.snapshot() } : {}),
+      ...(recovery ? { recovery } : {}),
       warnings: task.meta.warnings,
       timing: task.meta.timing,
       ...(task.meta.error ? { error: task.meta.error } : {}),
@@ -241,8 +500,14 @@ export class JobManager {
       timing: { queued_ms: 0, run_ms: 0 },
     };
 
-    writeFileAtomic(path.join(artifactDir, "prompt.md"), finalPrompt);
-    writeFileAtomic(
+    const enqueuedAtMs = Date.now();
+    const progress = new JobProgressTracker(jobId, "queued", enqueuedAtMs);
+    for (const warning of prepared.warnings) {
+      progress.warn(warning);
+    }
+
+    await writeFileAtomicAsync(path.join(artifactDir, "prompt.md"), finalPrompt);
+    await writeFileAtomicAsync(
       path.join(artifactDir, "manifest.json"),
       JSON.stringify(
         {
@@ -254,7 +519,8 @@ export class JobManager {
         2
       )
     );
-    this.persistMeta(meta);
+    await this.persistProgressAsync(artifactDir, progress.snapshot(enqueuedAtMs));
+    await this.persistMetaAsync(meta);
 
     let resolveDone!: (res: JobResult) => void;
     const donePromise = new Promise<JobResult>((resolve) => {
@@ -270,7 +536,10 @@ export class JobManager {
       force: input.force,
       model: input.model,
       canceled: false,
-      enqueuedAtMs: Date.now(),
+      enqueuedAtMs,
+      progress,
+      lastProgressPersistMs: enqueuedAtMs,
+      persistChain: Promise.resolve(),
       donePromise,
       resolveDone,
     };
@@ -311,7 +580,7 @@ export class JobManager {
     if (task.canceled) {
       task.meta.status = "canceled";
       task.meta.finished_at = new Date().toISOString();
-      this.persistMeta(task.meta);
+      await this.persistTerminalCommit(task);
       const res = this.toJobResult(task);
       task.resolveDone(res);
       this.activeTask = null;
@@ -323,7 +592,10 @@ export class JobManager {
     task.meta.timing.queued_ms = task.startedAtMs - task.enqueuedAtMs;
     task.meta.status = "running";
     task.meta.started_at = new Date(task.startedAtMs).toISOString();
-    this.persistMeta(task.meta);
+    task.progress.setPhase("connecting");
+    const initialRunningSnap = structuredClone(task.meta);
+    this.enqueuePersist(task, () => this.persistMetaAsync(initialRunningSnap));
+    this.persistProgressThrottled(task, true);
 
     try {
       const outcome = await this.driver.executeSend(
@@ -344,7 +616,20 @@ export class JobManager {
           onConversationUrl: (url) => {
             if (url && task.meta.conversation_url !== url) {
               task.meta.conversation_url = url;
-              this.persistMeta(task.meta);
+              const urlSnap = structuredClone(task.meta);
+              this.enqueuePersist(task, () => this.persistMetaAsync(urlSnap));
+            }
+          },
+          onProgress: (event) => {
+            if (event.kind === "phase") {
+              task.progress.setPhase(event.phase, event.detail);
+              this.persistProgressThrottled(task, true);
+            } else if (event.kind === "text") {
+              task.progress.updateLatestText(event.markdown, event.incomplete ?? true);
+              this.persistProgressThrottled(task, false);
+            } else if (event.kind === "warning") {
+              task.progress.warn(event.message);
+              this.persistProgressThrottled(task, false);
             }
           },
         }
@@ -360,20 +645,23 @@ export class JobManager {
 
       if (outcome.responseMarkdown) {
         task.responseMarkdown = outcome.responseMarkdown;
-        this.persistResponse(task.meta.artifact_dir, outcome.responseMarkdown);
       }
-      this.persistMeta(task.meta);
+      await this.persistTerminalCommit(task);
     } catch (err) {
-      task.meta.status = "failed";
+      const jobErr = toJobError(err);
+      task.meta.status = isAttentionErrorCode(jobErr.code) ? "attention" : "failed";
       task.meta.timing.run_ms = Date.now() - task.startedAtMs;
       task.meta.finished_at = new Date().toISOString();
-      task.meta.error = toJobError(err);
-      this.logger.error("Job failed", {
-        job_id: task.meta.job_id,
-        code: task.meta.error.code,
-        message: task.meta.error.message,
-      });
-      this.persistMeta(task.meta);
+      task.meta.error = jobErr;
+      this.logger.error(
+        task.meta.status === "attention" ? "Job requires manual user attention" : "Job failed",
+        {
+          job_id: task.meta.job_id,
+          code: task.meta.error.code,
+          message: task.meta.error.message,
+        }
+      );
+      await this.persistTerminalCommit(task);
     } finally {
       const finalResult = this.toJobResult(task);
       task.resolveDone(finalResult);
@@ -382,24 +670,31 @@ export class JobManager {
     }
   }
 
-  async getResult(jobId: string, waitSeconds = 0): Promise<JobResult> {
+  async getResult(
+    jobId: string,
+    waitSeconds = 0,
+    options?: { observeOnly?: boolean }
+  ): Promise<JobResult> {
     if (!JOB_ID_PATTERN.test(jobId)) {
       throw new McpToolError("JOB_NOT_FOUND", `Invalid job_id format: ${jobId}`);
     }
 
+    const effectiveWaitSeconds = options?.observeOnly ? 0 : waitSeconds;
     const live = this.liveTasks.get(jobId);
     if (live) {
       if (
-        waitSeconds > 0 &&
+        effectiveWaitSeconds > 0 &&
         (live.meta.status === "queued" || live.meta.status === "running")
       ) {
-        const res = await raceWithTimeout(live.donePromise, waitSeconds * 1000);
-        if (res !== "timeout") return res;
+        const res = await raceWithTimeout(live.donePromise, effectiveWaitSeconds * 1000);
+        if (res !== "timeout") {
+          return options?.observeOnly ? this.toJobResult(live, options) : res;
+        }
       }
       if (live.startedAtMs && live.meta.status === "running") {
         live.meta.timing.run_ms = Date.now() - live.startedAtMs;
       }
-      return this.toJobResult(live);
+      return this.toJobResult(live, options);
     }
 
     const artifactDir = path.join(this.runsDir, jobId);
@@ -408,14 +703,60 @@ export class JobManager {
       throw new McpToolError("JOB_NOT_FOUND", `No job found with id "${jobId}".`);
     }
 
-    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as JobMeta;
+    const meta = JSON.parse(await readTextRetryAsync(metaPath)) as JobMeta;
+    const statusPath = path.join(artifactDir, "status.json");
+    let hasTerminalSentinel = false;
+    if (fs.existsSync(statusPath)) {
+      try {
+        const sentinel = JSON.parse(
+          await readTextRetryAsync(statusPath)
+        ) as JobStatusSentinel;
+        hasTerminalSentinel = true;
+        if (
+          meta.status === "running" ||
+          meta.status === "queued" ||
+          meta.status === "pending"
+        ) {
+          meta.status = sentinel.status;
+          meta.finished_at = meta.finished_at ?? sentinel.finished_at;
+          if (sentinel.conversation_url && !meta.conversation_url) {
+            meta.conversation_url = sentinel.conversation_url;
+          }
+          if (sentinel.mode_verified && !meta.mode_verified) {
+            meta.mode_verified = sentinel.mode_verified;
+          }
+          if (sentinel.model_label && !meta.model_label) {
+            meta.model_label = sentinel.model_label;
+          }
+          if (sentinel.error && !meta.error) {
+            meta.error = sentinel.error;
+          }
+          if (sentinel.warnings?.length) {
+            for (const warning of sentinel.warnings) {
+              if (!meta.warnings.includes(warning)) {
+                meta.warnings.push(warning);
+              }
+            }
+          }
+          await this.persistMetaAsync(meta);
+        }
+      } catch (err) {
+        this.logger.warn("Failed to parse status.json sentinel", {
+          job_id: jobId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
     const responsePath = path.join(artifactDir, "response.md");
     let responseMarkdown = fs.existsSync(responsePath)
-      ? fs.readFileSync(responsePath, "utf8")
+      ? await readTextRetryAsync(responsePath)
       : undefined;
 
     // Cross-restart recovery for jobs left running when a prior server exited.
     if (
+      !options?.observeOnly &&
+      !hasTerminalSentinel &&
       (meta.status === "running" || meta.status === "pending") &&
       meta.conversation_url
     ) {
@@ -425,21 +766,99 @@ export class JobManager {
       );
       if (recovered.done && recovered.markdown) {
         responseMarkdown = recovered.markdown;
-        this.persistResponse(artifactDir, recovered.markdown);
         meta.status = "done";
         meta.finished_at = new Date().toISOString();
         meta.warnings.push("Recovered completed response from conversation_url after server restart.");
-        this.persistMeta(meta);
+        await this.persistResponseAsync(artifactDir, recovered.markdown);
+        await this.persistStatusSentinelAsync(artifactDir, {
+          status: "done",
+          finished_at: meta.finished_at,
+          conversation_url: meta.conversation_url,
+          ...(meta.mode_verified ? { mode_verified: meta.mode_verified } : {}),
+          ...(meta.model_label ? { model_label: meta.model_label } : {}),
+          warnings: [...meta.warnings],
+        });
+        await this.persistMetaAsync(meta);
       } else if (recovered.error) {
-        meta.status = "failed";
+        const nextStatus = isAttentionErrorCode(recovered.error.code) ? "attention" : "failed";
+        meta.status = nextStatus;
         meta.error = recovered.error;
         meta.finished_at = new Date().toISOString();
-        this.persistMeta(meta);
+        await this.persistStatusSentinelAsync(artifactDir, {
+          status: nextStatus,
+          finished_at: meta.finished_at,
+          conversation_url: meta.conversation_url,
+          warnings: [...meta.warnings],
+          error: meta.error,
+        });
+        await this.persistMetaAsync(meta);
       }
     }
 
+    const publicStatus: JobStatus = meta.status === "running" ? "pending" : meta.status;
+    const needsUserAction =
+      meta.error?.code === "LOGIN_REQUIRED"
+        ? ("login_required" as const)
+        : meta.error?.code === "HUMAN_VERIFICATION_REQUIRED"
+          ? ("human_verification_required" as const)
+          : undefined;
+    const recovery = buildRecoveryHint({
+      status: publicStatus,
+      error: meta.error,
+      conversationUrl: meta.conversation_url,
+    });
+    const includeProgress =
+      Boolean(options?.observeOnly) ||
+      publicStatus === "queued" ||
+      publicStatus === "pending" ||
+      publicStatus === "incomplete";
+
+    let progress: JobProgressSnapshot | undefined;
+    if (includeProgress) {
+      const progressPath = path.join(artifactDir, "progress.json");
+      if (fs.existsSync(progressPath)) {
+        try {
+          const rawSnap = JSON.parse(
+            await readTextRetryAsync(progressPath)
+          ) as JobProgressSnapshot;
+          progress = boundSnapshot(rawSnap);
+        } catch {
+          // Fall through to synthesized minimal snapshot.
+        }
+      }
+      if (!progress) {
+        const startedMs = Date.parse(meta.started_at ?? meta.created_at);
+        const fallbackTracker = new JobProgressTracker(
+          meta.job_id,
+          needsUserAction
+            ? "attention"
+            : meta.status === "running"
+              ? "streaming"
+              : meta.status === "pending"
+                ? "streaming"
+                : meta.status,
+          Number.isFinite(startedMs) ? startedMs : Date.now()
+        );
+        if (responseMarkdown) {
+          fallbackTracker.updateLatestText(
+            responseMarkdown,
+            publicStatus !== "done"
+          );
+        }
+        progress = fallbackTracker.snapshot();
+      }
+    }
+
+    const inlineResponse = options?.observeOnly
+      ? {}
+      : applyInlineResponseCap(
+          responseMarkdown,
+          artifactDir,
+          this.config.limits.maxInlineResponseBytes ?? 262144
+        );
+
     return {
-      status: meta.status === "running" ? "pending" : meta.status,
+      status: publicStatus,
       job_id: meta.job_id,
       artifact_dir: meta.artifact_dir,
       ...(meta.conversation_url ? { conversation_url: meta.conversation_url } : {}),
@@ -447,10 +866,13 @@ export class JobManager {
       mode_requested: meta.mode_requested,
       ...(meta.mode_verified ? { mode_verified: meta.mode_verified } : {}),
       ...(meta.model_label ? { model_label: meta.model_label } : {}),
+      ...(needsUserAction ? { needs_user_action: needsUserAction } : {}),
       upload_summary: meta.upload_summary,
       files: meta.files,
       skipped_files: meta.skipped_files,
-      ...(responseMarkdown ? { response_markdown: responseMarkdown } : {}),
+      ...inlineResponse,
+      ...(progress ? { progress } : {}),
+      ...(recovery ? { recovery } : {}),
       warnings: meta.warnings,
       timing: meta.timing,
       ...(meta.error ? { error: meta.error } : {}),
@@ -474,7 +896,7 @@ export class JobManager {
       live.meta.status = "canceled";
       live.meta.finished_at = new Date().toISOString();
       live.meta.warnings.push("Canceled while queued.");
-      this.persistMeta(live.meta);
+      await this.persistTerminalCommit(live);
       const res = this.toJobResult(live);
       live.resolveDone(res);
       return res;

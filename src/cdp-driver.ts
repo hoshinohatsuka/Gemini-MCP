@@ -16,6 +16,7 @@ import {
   probeCdp,
 } from "./launcher.js";
 import { filterObservedChips, matchesAnyLabel, ObservedChipCandidate, verifyObservedMode } from "./mode-guard.js";
+import { StreamOutcome, StreamVerdict } from "./stream-outcome.js";
 import {
   AppConfig,
   InspectReport,
@@ -906,6 +907,11 @@ export class CdpDriver implements BrowserDriver {
       : undefined;
 
     return await this.withBrowser(async (browser) => {
+      hooks.onProgress?.({
+        kind: "phase",
+        phase: "connecting",
+        detail: validatedTargetUrl ? "Opening conversation_url" : "Opening Gemini tab",
+      });
       const page = await this.getOrOpenGeminiPage(browser, {
         targetUrl: validatedTargetUrl ?? this.config.baseUrl,
         navigateIfMissing: true,
@@ -950,6 +956,11 @@ export class CdpDriver implements BrowserDriver {
         await page.keyboard.press("Backspace").catch(() => {});
       }
 
+      hooks.onProgress?.({
+        kind: "phase",
+        phase: "verifying_mode",
+        detail: req.model ? `mode=${req.mode}, model=${req.model}` : `mode=${req.mode}`,
+      });
       const modeVerified = await this.ensureMode(page, req.mode, req.artifactDir);
       let modelLabel = await this.readModelLabel(page);
       this.logger.info("executeSend: mode_verified", {
@@ -963,12 +974,23 @@ export class CdpDriver implements BrowserDriver {
       }
 
       if (req.attachedPaths.length > 0) {
+        hooks.onProgress?.({
+          kind: "phase",
+          phase: "uploading",
+          detail: `${req.attachedPaths.length} file(s)`,
+        });
         await this.attachFiles(browser, page, req.attachedPaths, req.artifactDir);
         this.logger.info("executeSend: files_attached", {
           job_id: req.jobId,
           count: req.attachedPaths.length,
         });
       }
+
+      hooks.onProgress?.({
+        kind: "phase",
+        phase: "submitting",
+        detail: `prompt_chars=${req.finalPrompt.length}`,
+      });
 
       // Insert prompt cleanly via Playwright keyboard/fill without touching OS clipboard.
       await composer.click({ timeout: 5000 });
@@ -1039,12 +1061,48 @@ export class CdpDriver implements BrowserDriver {
 
       let lastReportedUrl = page.url();
       hooks.onConversationUrl(lastReportedUrl);
+      hooks.onProgress?.({
+        kind: "phase",
+        phase: "streaming",
+        detail: "Waiting for response stream",
+      });
 
       const responseDeadline = Date.now() + this.config.limits.responseTimeoutSeconds * 1000;
       const stableRequiredMs = this.config.limits.stableSeconds * 1000;
-      let lastMarkdown = "";
-      let stableSinceMs: number | null = null;
+      const streamOutcome = new StreamOutcome({
+        stableRequiredMs,
+        responseTimeoutSeconds: this.config.limits.responseTimeoutSeconds,
+      });
       let lastPollLogMs = 0;
+      let lastTextProgressMs = 0;
+
+      const finishFromVerdict = async (verdict: StreamVerdict): Promise<ExecuteSendOutcome> => {
+        const finalUrl = page.url();
+        if (finalUrl && finalUrl !== lastReportedUrl) {
+          lastReportedUrl = finalUrl;
+          hooks.onConversationUrl(finalUrl);
+        }
+        if (verdict.kind === "error") {
+          const artifacts = verdict.artifactLabel
+            ? await this.captureFailureArtifacts(page, req.artifactDir, verdict.artifactLabel)
+            : undefined;
+          throw new McpToolError(verdict.code, verdict.message, {
+            ...(verdict.hint ? { hint: verdict.hint } : {}),
+            ...(artifacts?.length ? { artifacts } : {}),
+            ...(verdict.warnings.length
+              ? { details: { recovered_warnings: verdict.warnings } }
+              : {}),
+          });
+        }
+        return {
+          status: verdict.kind,
+          ...(verdict.responseMarkdown ? { responseMarkdown: verdict.responseMarkdown } : {}),
+          conversationUrl: finalUrl,
+          modeVerified,
+          modelLabel,
+          warnings: verdict.warnings,
+        };
+      };
 
       while (Date.now() < responseDeadline) {
         this.assertConnected(browser, page);
@@ -1060,63 +1118,59 @@ export class CdpDriver implements BrowserDriver {
             await stopBtn.click({ timeout: 3000 }).catch(() => {});
             await sleep(500);
           }
-          const partial =
-            (await this.extractLatestResponseMarkdown(
-              page,
-              beforeResponses.count,
-              req.includeThinking
-            )) || lastMarkdown;
-          return {
-            status: "canceled",
-            ...(partial ? { responseMarkdown: partial } : {}),
-            conversationUrl: page.url(),
-            modeVerified,
-            modelLabel,
-            warnings: ["Generation stopped by gemini_cancel."],
-          };
+          const partial = await this.extractLatestResponseMarkdown(
+            page,
+            beforeResponses.count,
+            req.includeThinking
+          ).catch(() => "");
+          streamOutcome.markCanceled(partial);
+          return finishFromVerdict(streamOutcome.finalize("canceled", { markdown: partial }));
         }
 
         const gate = await this.detectAuthOrCaptcha(page);
-        if (gate === "human_verification_required") {
-          throw new McpToolError(
-            "HUMAN_VERIFICATION_REQUIRED",
-            "Human verification interrupted response generation."
-          );
-        }
-        if (gate === "login_required") {
-          throw new McpToolError(
-            "LOGIN_REQUIRED",
-            "Google sign-in expired or redirected to login during response generation.",
-            {
-              hint: "Sign in manually in the visible Chrome window, then retry or check conversation_url via gemini_result.",
-            }
-          );
+        if (gate) {
+          streamOutcome.markAuthGate(gate);
+          return finishFromVerdict(streamOutcome.finalize("auth_gate"));
         }
 
         const banner = await this.detectBannerError(page);
         if (banner) {
-          const artifacts = await this.captureFailureArtifacts(page, req.artifactDir, "banner-error");
-          throw new McpToolError(
-            banner.kind === "rate_limit" ? "RATE_LIMITED_REMOTE" : "GENERATION_ERROR",
-            `Gemini Web reported an error: ${banner.text}`,
-            { artifacts }
-          );
+          streamOutcome.markBannerError(banner);
+          return finishFromVerdict(streamOutcome.finalize("banner_error"));
         }
 
-        const currentMd = await this.extractLatestResponseMarkdown(
-          page,
-          beforeResponses.count,
-          req.includeThinking
-        );
-        const stopMatch = await this.firstMatchingVisibleSelector(
-          page,
-          this.config.selectors.stopButton
-        );
-        const streamingMatch = await this.firstMatchingVisibleSelector(
-          page,
-          this.config.selectors.streamingIndicators
-        );
-        const isStreaming = Boolean(stopMatch) || Boolean(streamingMatch);
+        let currentMd = "";
+        let isStreaming = true;
+        let stopMatch: { selector: string; locator: Locator } | null = null;
+        let streamingMatch: { selector: string; locator: Locator } | null = null;
+
+        try {
+          currentMd = await this.extractLatestResponseMarkdown(
+            page,
+            beforeResponses.count,
+            req.includeThinking
+          );
+          stopMatch = await this.firstMatchingVisibleSelector(
+            page,
+            this.config.selectors.stopButton
+          );
+          streamingMatch = await this.firstMatchingVisibleSelector(
+            page,
+            this.config.selectors.streamingIndicators
+          );
+          isStreaming = Boolean(stopMatch) || Boolean(streamingMatch);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const warnMsg = `Transient DOM poll warning: ${msg}`;
+          streamOutcome.recordWarning(warnMsg);
+          hooks.onProgress?.({ kind: "warning", message: warnMsg });
+          this.logger.warn("executeSend: transient DOM poll warning", {
+            job_id: req.jobId,
+            error: msg,
+          });
+          await sleep(1000);
+          continue;
+        }
 
         if (Date.now() - lastPollLogMs >= 10000) {
           lastPollLogMs = Date.now();
@@ -1132,49 +1186,50 @@ export class CdpDriver implements BrowserDriver {
           });
         }
 
-        if (currentMd !== lastMarkdown) {
-          lastMarkdown = currentMd;
-          stableSinceMs = null;
-        } else if (!isStreaming && currentMd.length > 0) {
-          if (stableSinceMs === null) {
-            stableSinceMs = Date.now();
-          } else if (Date.now() - stableSinceMs >= stableRequiredMs) {
-            const finalUrl = page.url();
-            if (finalUrl !== lastReportedUrl) hooks.onConversationUrl(finalUrl);
-            return {
-              status: "done",
-              responseMarkdown: currentMd,
-              conversationUrl: finalUrl,
-              modeVerified,
-              modelLabel,
-              warnings: [],
-            };
-          }
-        } else {
-          stableSinceMs = null;
+        const sampleResult = streamOutcome.observeSample({
+          markdown: currentMd,
+          isStreaming,
+          nowMs: Date.now(),
+        });
+        if (currentMd && (sampleResult.changed || Date.now() - lastTextProgressMs >= 2000)) {
+          lastTextProgressMs = Date.now();
+          hooks.onProgress?.({
+            kind: "text",
+            markdown: currentMd,
+            incomplete: isStreaming || !sampleResult.completed,
+          });
+        }
+        if (sampleResult.completed) {
+          hooks.onProgress?.({
+            kind: "phase",
+            phase: "extracting",
+            detail: `markdown_chars=${currentMd.length}`,
+          });
+          return finishFromVerdict(streamOutcome.finalize("completed"));
         }
 
         await sleep(1000);
       }
 
-      if (lastMarkdown) {
-        return {
-          status: "incomplete",
-          responseMarkdown: lastMarkdown,
-          conversationUrl: page.url(),
-          modeVerified,
-          modelLabel,
-          warnings: [
-            `Response did not finish within ${this.config.limits.responseTimeoutSeconds}s; returning partial text.`,
-          ],
-        };
-      }
+      this.assertConnected(browser, page);
+      const finalMd = await this.extractLatestResponseMarkdown(
+        page,
+        beforeResponses.count,
+        req.includeThinking
+      ).catch(() => "");
+      const finalStreaming = await Promise.all([
+        this.anyVisible(page, this.config.selectors.stopButton),
+        this.anyVisible(page, this.config.selectors.streamingIndicators),
+      ])
+        .then(([stopVis, indVis]) => stopVis || indVis)
+        .catch(() => true);
 
-      const artifacts = await this.captureFailureArtifacts(page, req.artifactDir, "extraction-empty");
-      throw new McpToolError(
-        "EXTRACTION_FAILED",
-        `Timed out after ${this.config.limits.responseTimeoutSeconds}s with no extractable response.`,
-        { artifacts }
+      return finishFromVerdict(
+        streamOutcome.finalize("hard_timeout", {
+          markdown: finalMd,
+          isStreaming: finalStreaming,
+          nowMs: Date.now(),
+        })
       );
     });
   }

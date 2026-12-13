@@ -169,4 +169,161 @@ describe("JobManager", () => {
     assert.equal(r2.status, "done");
     assert.notEqual(r1.job_id, r2.job_id);
   });
+
+  it("reconciles interrupted meta.json using two-phase status.json sentinel without conversation_url", async () => {
+    const driver = new FakeDriver(config);
+    const jobId = "20261210-020304-deadbe";
+    const jobDir = path.join(homeDir, "runs", jobId);
+    fs.mkdirSync(jobDir, { recursive: true });
+
+    const meta: JobMeta = {
+      job_id: jobId,
+      status: "running",
+      artifact_dir: jobDir,
+      intent: "plan",
+      mode_requested: "chat",
+      upload_summary: {
+        strategy_used: "none",
+        attached_paths: [],
+        source_file_count: 0,
+        total_bytes: 0,
+        deduplicated_count: 0,
+      },
+      files: [],
+      skipped_files: [],
+      warnings: [],
+      include_thinking: false,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      timing: { queued_ms: 0, run_ms: 500 },
+    };
+    fs.writeFileSync(path.join(jobDir, "meta.json"), JSON.stringify(meta, null, 2), "utf8");
+    fs.writeFileSync(path.join(jobDir, "response.md"), "## 结论\n\nCommitted before meta flush.", "utf8");
+    fs.writeFileSync(
+      path.join(jobDir, "status.json"),
+      JSON.stringify(
+        {
+          status: "done",
+          finished_at: new Date().toISOString(),
+          mode_verified: "chat",
+          model_label: "2.5 Pro",
+          warnings: ["Sentinel warning preserved."],
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const manager = new JobManager(config, driver, createLogger(homeDir));
+    const res = await manager.getResult(jobId, 0);
+    assert.equal(res.status, "done");
+    assert.equal(res.response_markdown, "## 结论\n\nCommitted before meta flush.");
+    assert.equal(res.mode_verified, "chat");
+    assert.ok(res.warnings.includes("Sentinel warning preserved."));
+
+    const persistedMeta = JSON.parse(
+      fs.readFileSync(path.join(jobDir, "meta.json"), "utf8")
+    ) as JobMeta;
+    assert.equal(persistedMeta.status, "done");
+  });
+
+  it("prunes oldest completed runs beyond maxRetainedRuns while preserving active jobs", async () => {
+    const pruneConfig: AppConfig = {
+      ...config,
+      limits: {
+        ...config.limits,
+        maxRetainedRuns: 3,
+        maxQueueSize: 5,
+      },
+    };
+    const fastDriver = new FakeDriver(pruneConfig, { behavior: "fast", delayMs: 5 });
+    const manager = new JobManager(pruneConfig, fastDriver, createLogger(homeDir));
+
+    const runsDir = path.join(homeDir, "runs");
+    const activeOldId = "20261201-000001-111111";
+    const activeOldDir = path.join(runsDir, activeOldId);
+    fs.mkdirSync(activeOldDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(activeOldDir, "meta.json"),
+      JSON.stringify(
+        {
+          job_id: activeOldId,
+          status: "running",
+          artifact_dir: activeOldDir,
+          intent: "plan",
+          mode_requested: "chat",
+          upload_summary: {
+            strategy_used: "none",
+            attached_paths: [],
+            source_file_count: 0,
+            total_bytes: 0,
+            deduplicated_count: 0,
+          },
+          files: [],
+          skipped_files: [],
+          warnings: [],
+          include_thinking: false,
+          created_at: "2026-12-01T00:00:01.000Z",
+          updated_at: "2026-12-01T00:00:01.000Z",
+          timing: { queued_ms: 0, run_ms: 0 },
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const completedIds: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const done = await manager.submit(makeBaseInput({ wait_seconds: 5 }));
+      assert.equal(done.status, "done");
+      completedIds.push(done.job_id);
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+
+    assert.equal(fs.existsSync(activeOldDir), true);
+    assert.equal(fs.existsSync(path.join(runsDir, completedIds[0])), false);
+    assert.equal(fs.existsSync(path.join(runsDir, completedIds[1])), false);
+    assert.equal(fs.existsSync(path.join(runsDir, completedIds[2])), true);
+    assert.equal(fs.existsSync(path.join(runsDir, completedIds[3])), true);
+    assert.equal(fs.existsSync(path.join(runsDir, completedIds[4])), true);
+  });
+
+  it("caps oversized inline response_markdown while preserving full text in response.md and marks login as attention", async () => {
+    const longReply = "## 结论\n\n" + "长内容😀".repeat(600);
+    const cappedConfig: AppConfig = {
+      ...config,
+      limits: {
+        ...config.limits,
+        maxInlineResponseBytes: 1024,
+      },
+    };
+    const driver = new FakeDriver(cappedConfig, {
+      behavior: "fast",
+      delayMs: 5,
+      replyMarkdown: longReply,
+    });
+    const manager = new JobManager(cappedConfig, driver, createLogger(homeDir));
+
+    const done = await manager.submit(makeBaseInput({ wait_seconds: 5 }));
+    assert.equal(done.status, "done");
+    assert.equal(done.response_truncated, true);
+    assert.ok(done.response_file?.endsWith("response.md"));
+    assert.ok(done.response_markdown);
+    assert.ok(Buffer.byteLength(done.response_markdown, "utf8") <= 1024);
+    assert.equal(done.response_markdown.includes("\uFFFD"), false);
+    assert.equal(fs.readFileSync(done.response_file!, "utf8"), longReply);
+
+    const loginDriver = new FakeDriver(cappedConfig, { behavior: "login_required" });
+    const loginManager = new JobManager(cappedConfig, loginDriver, createLogger(homeDir));
+    const attention = await loginManager.submit(makeBaseInput({ wait_seconds: 5 }));
+    assert.equal(attention.status, "attention");
+    assert.equal(attention.needs_user_action, "login_required");
+    assert.equal(attention.error?.code, "LOGIN_REQUIRED");
+    const sentinel = JSON.parse(
+      fs.readFileSync(path.join(attention.artifact_dir, "status.json"), "utf8")
+    ) as { status: string };
+    assert.equal(sentinel.status, "attention");
+  });
 });

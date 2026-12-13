@@ -4,6 +4,7 @@ import { z } from "zod";
 import { BrowserDriver } from "./driver.js";
 import { JobManager } from "./jobs.js";
 import { ensureChromeRunning, openDailyBrowserWindow } from "./launcher.js";
+import { buildRecoveryHint } from "./observation.js";
 import { AppConfig, Logger, toJobError } from "./types.js";
 
 function jsonResult(payload: unknown, isError = false) {
@@ -16,6 +17,19 @@ function jsonResult(payload: unknown, isError = false) {
       },
     ],
   };
+}
+
+function errorResult(err: unknown) {
+  const jobErr = toJobError(err);
+  const recovery = buildRecoveryHint({ status: "failed", error: jobErr });
+  return jsonResult(
+    {
+      ok: false,
+      error: jobErr,
+      ...(recovery ? { recovery } : {}),
+    },
+    true
+  );
 }
 
 function makeProbeDir(homeDir: string): string {
@@ -50,7 +64,7 @@ export function registerTools(
           ...queueState,
         });
       } catch (err) {
-        return jsonResult({ ok: false, error: toJobError(err) }, true);
+        return errorResult(err);
       }
     }
   );
@@ -87,6 +101,7 @@ export function registerTools(
           startIfNeeded: args.start_if_needed,
           waitSeconds: args.wait_seconds,
           browser: args.browser,
+          logger: deps.logger,
         });
         let status = await deps.driver.getStatus();
         if (launch.mode === "channel" && !status.gemini_tab_found && args.start_if_needed) {
@@ -114,7 +129,7 @@ export function registerTools(
           connection_mode: launch.mode,
         });
       } catch (err) {
-        return jsonResult({ ok: false, error: toJobError(err) }, true);
+        return errorResult(err);
       }
     }
   );
@@ -135,11 +150,11 @@ export function registerTools(
           .enum(["chat", "task"])
           .optional()
           .default("chat")
-          .describe("Gemini Web mode. Defaults to 'chat'. Use 'task' only for lightweight edits."),
+          .describe("Gemini Web mode. Defaults to 'chat'. Plan/architecture/review always require 'chat'; use 'task' only for light_edit or qa with task_reason."),
         task_reason: z
           .string()
           .optional()
-          .describe("Required concrete reason (>= 6 chars) when mode='task' is requested."),
+          .describe("Required concrete reason (>= 6 chars) when mode='task' is requested; omit when mode='chat'."),
         diff: z
           .string()
           .optional()
@@ -155,7 +170,7 @@ export function registerTools(
         base_dir: z
           .string()
           .optional()
-          .describe("Workspace root used for relative paths and tree display."),
+          .describe("Workspace root path on disk for resolving relative paths and rendering the uploaded tree. Pass when supplying relative paths."),
         upload_strategy: z
           .enum(["auto", "attach", "bundle"])
           .optional()
@@ -197,7 +212,7 @@ export function registerTools(
         model: z
           .string()
           .optional()
-          .describe("Optional model label to switch to; omit to keep Gemini Web's current selection."),
+          .describe("Optional Gemini Web model label; ALWAYS omit unless the user explicitly specified a model name (never guess a label)."),
         include_thinking: z
           .boolean()
           .optional()
@@ -208,7 +223,7 @@ export function registerTools(
           .min(0)
           .max(300)
           .optional()
-          .describe("Max seconds to wait synchronously before returning 'pending' (default 60; 0 returns immediately)."),
+          .describe("Max seconds to wait synchronously before returning 'pending' with a progress snapshot (default 60; 0 returns immediately). Never resubmit on 'pending'; poll gemini_result."),
       },
     },
     async (args) => {
@@ -216,7 +231,7 @@ export function registerTools(
         const result = await deps.jobs.submit(args);
         return jsonResult(result, result.status === "failed");
       } catch (err) {
-        return jsonResult({ ok: false, error: toJobError(err) }, true);
+        return errorResult(err);
       }
     }
   );
@@ -225,7 +240,7 @@ export function registerTools(
     "gemini_result",
     {
       description:
-        "Fetch the result of a gemini_send job by job_id (supports waiting for completion and disk/URL recovery across server restarts).",
+        "Fetch the result or bounded <=8 KiB progress observation of a gemini_send job by job_id (supports synchronous waiting, disk/URL recovery across restarts, and observe_only live phase/excerpt checks).",
       inputSchema: {
         job_id: z.string().min(1).describe("Job ID returned by gemini_send."),
         wait_seconds: z
@@ -234,15 +249,22 @@ export function registerTools(
           .max(300)
           .optional()
           .default(0)
-          .describe("Optional seconds to wait if job is still pending/queued."),
+          .describe("Seconds to wait if job is still pending/queued (ignored when observe_only=true)."),
+        observe_only: z
+          .boolean()
+          .optional()
+          .default(false)
+          .describe("Return immediately with a bounded <=8 KiB progress snapshot and omit response_markdown."),
       },
     },
     async (args) => {
       try {
-        const result = await deps.jobs.getResult(args.job_id, args.wait_seconds);
+        const result = await deps.jobs.getResult(args.job_id, args.wait_seconds, {
+          observeOnly: args.observe_only,
+        });
         return jsonResult(result, result.status === "failed");
       } catch (err) {
-        return jsonResult({ ok: false, error: toJobError(err) }, true);
+        return errorResult(err);
       }
     }
   );
@@ -261,7 +283,7 @@ export function registerTools(
         const result = await deps.jobs.cancel(args.job_id);
         return jsonResult(result);
       } catch (err) {
-        return jsonResult({ ok: false, error: toJobError(err) }, true);
+        return errorResult(err);
       }
     }
   );
@@ -279,7 +301,7 @@ export function registerTools(
         const report = await deps.driver.inspectUi(probeDir);
         return jsonResult(report);
       } catch (err) {
-        return jsonResult({ ok: false, error: toJobError(err) }, true);
+        return errorResult(err);
       }
     }
   );

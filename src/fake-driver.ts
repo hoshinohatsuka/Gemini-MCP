@@ -89,6 +89,7 @@ export class FakeDriver implements BrowserDriver {
   }
 
   async executeSend(req: ExecuteSendRequest, hooks: ExecuteSendHooks): Promise<ExecuteSendOutcome> {
+    hooks.onProgress?.({ kind: "phase", phase: "connecting", detail: "Fake Chrome CDP" });
     const behavior = this.scenario.behavior ?? "fast";
     if (behavior === "login_required") {
       throw new McpToolError("LOGIN_REQUIRED", "Fake login required.");
@@ -97,6 +98,11 @@ export class FakeDriver implements BrowserDriver {
     const url = req.conversationUrl ?? this.scenario.conversationUrl ?? `https://gemini.google.com/app/${req.jobId}`;
     hooks.onConversationUrl(url);
 
+    hooks.onProgress?.({
+      kind: "phase",
+      phase: "verifying_mode",
+      detail: `mode=${req.mode}`,
+    });
     if (behavior === "fail_mode") {
       const check = verifyObservedMode(req.mode, ["任务模式"], this.config.selectors);
       throw new McpToolError(
@@ -108,6 +114,17 @@ export class FakeDriver implements BrowserDriver {
     if (behavior === "error") {
       throw new McpToolError("GENERATION_ERROR", "Fake Gemini generation error banner detected.");
     }
+
+    hooks.onProgress?.({
+      kind: "phase",
+      phase: "submitting",
+      detail: `prompt_chars=${req.finalPrompt.length}`,
+    });
+    hooks.onProgress?.({
+      kind: "phase",
+      phase: "streaming",
+      detail: "Generating fake reply",
+    });
 
     const totalDelay = this.scenario.delayMs ?? (behavior === "slow" ? 400 : 10);
     const stepMs = 20;
@@ -127,6 +144,12 @@ export class FakeDriver implements BrowserDriver {
           warnings: ["Canceled during generation; partial output captured."],
         };
       }
+      if (behavior === "slow" && elapsed === 0) {
+        const chunk =
+          this.scenario.partialMarkdown ??
+          `## Progress\n\nGenerating response for \`${req.jobId}\`...`;
+        hooks.onProgress?.({ kind: "text", markdown: chunk, incomplete: true });
+      }
       await new Promise((resolve) => setTimeout(resolve, Math.min(stepMs, totalDelay - elapsed)));
       elapsed += stepMs;
     }
@@ -135,6 +158,8 @@ export class FakeDriver implements BrowserDriver {
       this.scenario.replyMarkdown ??
       `## 结论\n\nFake reply for job \`${req.jobId}\` (mode=${req.mode}, attachments=${req.attachedPaths.length}).`;
     this.conversations.set(url, md);
+    hooks.onProgress?.({ kind: "text", markdown: md, incomplete: false });
+    hooks.onProgress?.({ kind: "phase", phase: "extracting", detail: `markdown_chars=${md.length}` });
 
     return {
       status: "done",

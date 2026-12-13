@@ -14,7 +14,9 @@
     "stableSeconds": 2.5,
     "sendConfirmSeconds": 10,
     "minIntervalSeconds": 5,
-    "maxJobsPerHour": 30
+    "maxJobsPerHour": 30,
+    "maxRetainedRuns": 50,
+    "maxInlineResponseBytes": 262144
   },
   "upload": {
     "nativeMediaExtensions": [

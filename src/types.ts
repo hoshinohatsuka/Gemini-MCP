@@ -7,6 +7,7 @@ export type JobStatus =
   | "running"
   | "pending"
   | "done"
+  | "attention"
   | "failed"
   | "canceled"
   | "incomplete";
@@ -98,6 +99,8 @@ export interface LimitsConfig {
   sendConfirmSeconds: number;
   minIntervalSeconds: number;
   maxJobsPerHour: number;
+  maxRetainedRuns?: number;
+  maxInlineResponseBytes?: number;
 }
 
 export interface UploadConfig {
@@ -199,6 +202,65 @@ export interface SendInput {
   wait_seconds?: number;
 }
 
+export type JobPhase =
+  | "queued"
+  | "connecting"
+  | "verifying_mode"
+  | "uploading"
+  | "submitting"
+  | "streaming"
+  | "extracting"
+  | "done"
+  | "attention"
+  | "failed"
+  | "canceled"
+  | "incomplete";
+
+export interface JobActivityItem {
+  step: string;
+  status: "running" | "done" | "error";
+  started_at: string;
+  updated_at: string;
+  detail?: string;
+}
+
+export interface JobLatestText {
+  text: string;
+  truncated: boolean;
+  updated_at: string;
+  incomplete: boolean;
+  total_chars: number;
+}
+
+export interface JobProgressSnapshot {
+  job_id: string;
+  phase: JobPhase;
+  elapsed_ms: number;
+  last_event_at: string | null;
+  recent_activities: JobActivityItem[];
+  latest_text: JobLatestText | null;
+  warnings: string[];
+  truncated?: boolean;
+}
+
+export type RecoveryAction =
+  | "poll_result"
+  | "inspect_partial_or_retry"
+  | "user_login"
+  | "user_human_verification"
+  | "open_browser"
+  | "wait_and_retry"
+  | "inspect_ui"
+  | "fix_input";
+
+export interface JobRecoveryHint {
+  action_required: RecoveryAction;
+  requires_user_action: boolean;
+  suggested_wait_seconds?: number;
+  next_tool: string;
+  note: string;
+}
+
 export interface JobResult {
   status: JobStatus;
   job_id: string;
@@ -208,15 +270,30 @@ export interface JobResult {
   mode_requested: Mode;
   mode_verified?: Mode;
   model_label?: string;
+  needs_user_action?: "login_required" | "human_verification_required";
   upload_summary?: UploadSummary;
   files: FileManifestEntry[];
   skipped_files: SkippedFileEntry[];
   response_markdown?: string;
+  response_file?: string;
+  response_truncated?: boolean;
+  progress?: JobProgressSnapshot;
+  recovery?: JobRecoveryHint;
   warnings: string[];
   timing: {
     queued_ms: number;
     run_ms: number;
   };
+  error?: JobError;
+}
+
+export interface JobStatusSentinel {
+  status: "done" | "attention" | "failed" | "canceled" | "incomplete";
+  finished_at: string;
+  conversation_url?: string;
+  mode_verified?: Mode;
+  model_label?: string;
+  warnings?: string[];
   error?: JobError;
 }
 
@@ -242,6 +319,16 @@ export interface JobMeta {
     queued_ms: number;
     run_ms: number;
   };
+  error?: JobError;
+}
+
+export interface JobStatusSentinel {
+  status: "done" | "attention" | "failed" | "canceled" | "incomplete";
+  finished_at: string;
+  conversation_url?: string;
+  mode_verified?: Mode;
+  model_label?: string;
+  warnings?: string[];
   error?: JobError;
 }
 
