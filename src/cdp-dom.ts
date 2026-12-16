@@ -332,6 +332,12 @@ async function clickBenignOverlayDismissButton(page: Page): Promise<boolean> {
       return true;
     }
   }
+  const backdrop = page.locator(".cdk-overlay-backdrop.cdk-overlay-backdrop-showing").first();
+  if (await backdrop.isVisible().catch(() => false)) {
+    await backdrop.click({ position: { x: 8, y: 8 }, force: true }).catch(() => {});
+    await sleep(250);
+    return true;
+  }
   return false;
 }
 

@@ -60,6 +60,6 @@ Settings are merged in order:
 1. Built-in `config/default.json`
 2. Optional user overrides at `~/.gemini-mcp/config.json` (or `$GEMINI_MCP_HOME/config.json`)
 3. Optional explicit file from `GEMINI_CONFIG_PATH`
-4. Environment overrides (`GEMINI_CDP_URL`, `GEMINI_BASE_URL`, `GEMINI_ALLOW_TASK_MODE`, `GEMINI_ALLOWED_ROOTS`, `GEMINI_MCP_HOME`, `GEMINI_CHROME_PROFILE`)
+4. Environment overrides (`GEMINI_CDP_URL`, `GEMINI_BASE_URL`, `GEMINI_ALLOW_TASK_MODE`, `GEMINI_DEFAULT_MODEL`, `GEMINI_DEFAULT_THINKING_LEVEL`, `GEMINI_ALLOWED_ROOTS`, `GEMINI_MCP_HOME`, `GEMINI_CHROME_PROFILE`)
 
 Call `gemini_status` or `node dist/src/doctor.js --check --json` to inspect active `config_layers` and `config_provenance`.

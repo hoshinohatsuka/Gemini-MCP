@@ -5,11 +5,10 @@ import {
   assertReadyAndLoggedIn,
   attachFiles,
   clearDraftOrFail,
-  ensureMode,
   insertPromptAndConfirmSend,
   prepareConversationPage,
-  switchModelIfRequested,
 } from "./cdp-actions.js";
+import { ensureModeModelAndThinking } from "./cdp-model.js";
 import {
   anyVisible,
   collectUiSnapshot,
@@ -299,6 +298,8 @@ export class CdpDriver implements BrowserDriver {
         observed_mode: observedMode,
         observed_active_chips: chips ?? [],
         model_label: modelLabel,
+        default_model: this.config.defaultModel,
+        default_thinking_level: this.config.defaultThinkingLevel,
         allow_task_mode: this.config.allowTaskMode,
         config_source: this.config.configSource,
         home_dir: this.config.homeDir,
@@ -375,32 +376,39 @@ export class CdpDriver implements BrowserDriver {
         force: req.force,
       });
 
+      const statusParts = [`mode=${req.mode}`];
+      if (req.model) statusParts.push(`model=${req.model}`);
+      if (req.thinkingLevel && req.thinkingLevel !== "default") {
+        statusParts.push(`thinking=${req.thinkingLevel}`);
+      }
       hooks.onProgress?.({
         kind: "phase",
         phase: "verifying_mode",
-        detail: req.model ? `mode=${req.mode}, model=${req.model}` : `mode=${req.mode}`,
+        detail: statusParts.join(", "),
       });
-      const modeVerified = await ensureMode(
+      const selection = await ensureModeModelAndThinking({
         page,
-        req.mode,
-        this.config.selectors,
-        req.artifactDir
-      );
-      let modelLabel = await readModelLabel(page, this.config.selectors);
+        requestedMode: req.mode,
+        model: req.model,
+        modelExplicit: Boolean(req.modelExplicit),
+        thinkingLevel: req.thinkingLevel,
+        thinkingLevelExplicit: Boolean(req.thinkingLevelExplicit),
+        selectors: this.config.selectors,
+        artifactDir: req.artifactDir,
+        logger: this.logger,
+      });
+      const modeVerified = selection.modeVerified;
+      const modelLabel = selection.modelLabel;
+      const thinkingLevelVerified = selection.thinkingLevelVerified;
+      for (const warnMsg of selection.warnings) {
+        hooks.onProgress?.({ kind: "warning", message: warnMsg });
+      }
       this.logger.info("executeSend: mode_verified", {
         job_id: req.jobId,
         modeVerified,
         modelLabel,
+        thinkingLevelVerified,
       });
-
-      if (req.model) {
-        modelLabel = await switchModelIfRequested(
-          page,
-          this.config.selectors,
-          req.model,
-          req.artifactDir
-        );
-      }
 
       if (req.attachedPaths.length > 0) {
         hooks.onProgress?.({
@@ -446,6 +454,8 @@ export class CdpDriver implements BrowserDriver {
         beforeResponsesCount,
         modeVerified,
         modelLabel,
+        thinkingLevelVerified,
+        initialWarnings: selection.warnings,
         config: this.config,
         logger: this.logger,
       });

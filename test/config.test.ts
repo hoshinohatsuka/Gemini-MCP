@@ -69,6 +69,36 @@ describe("layered config & provenance", () => {
     assert.equal(provByKey.get("limits.maxRetainedRuns")?.source, "user");
   });
 
+  it("defaults model to Neon and thinking level to high, and supports env overrides", () => {
+    const cleanHome = makeTempDir("gemini-cfg-defaults-");
+    const defaultsCfg = loadConfig({ GEMINI_MCP_HOME: cleanHome });
+    assert.equal(defaultsCfg.defaultModel, "Neon");
+    assert.equal(defaultsCfg.defaultThinkingLevel, "high");
+
+    const overrideCfg = loadConfig({
+      GEMINI_MCP_HOME: cleanHome,
+      GEMINI_DEFAULT_MODEL: "Hydrogen",
+      GEMINI_DEFAULT_THINKING_LEVEL: "中",
+    });
+    assert.equal(overrideCfg.defaultModel, "Hydrogen");
+    assert.equal(overrideCfg.defaultThinkingLevel, "medium");
+    const provByKey = new Map((overrideCfg.configProvenance ?? []).map((p) => [p.key, p]));
+    assert.equal(provByKey.get("defaultModel")?.source, "env");
+    assert.equal(provByKey.get("defaultThinkingLevel")?.source, "env");
+
+    const userFallbackHome = makeTempDir("gemini-cfg-blank-env-");
+    fs.writeFileSync(
+      path.join(userFallbackHome, "config.json"),
+      JSON.stringify({ defaultThinkingLevel: "low" }),
+      "utf8"
+    );
+    const fallbackCfg = loadConfig({
+      GEMINI_MCP_HOME: userFallbackHome,
+      GEMINI_DEFAULT_THINKING_LEVEL: "   ",
+    });
+    assert.equal(fallbackCfg.defaultThinkingLevel, "low");
+  });
+
   it("throws explicit error containing file path when user or explicit config JSON is malformed", () => {
     const homeDir = makeTempDir("gemini-cfg-bad-user-");
     const badUserPath = path.join(homeDir, "config.json");

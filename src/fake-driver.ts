@@ -50,7 +50,9 @@ export class FakeDriver implements BrowserDriver {
       url: this.scenario.conversationUrl ?? this.config.baseUrl,
       observed_mode: "chat",
       observed_active_chips: [],
-      model_label: this.scenario.modelLabel ?? "2.5 Pro",
+      model_label: this.scenario.modelLabel ?? this.config.defaultModel ?? "Neon",
+      default_model: this.config.defaultModel,
+      default_thinking_level: this.config.defaultThinkingLevel,
       allow_task_mode: this.config.allowTaskMode,
       config_source: this.config.configSource,
       home_dir: this.config.homeDir,
@@ -88,6 +90,26 @@ export class FakeDriver implements BrowserDriver {
     return report;
   }
 
+  private buildFakeOutcome(
+    req: ExecuteSendRequest,
+    status: "done" | "canceled",
+    url: string,
+    markdown: string,
+    warnings: string[]
+  ): ExecuteSendOutcome {
+    const thinkingLevelVerified =
+      req.thinkingLevel && req.thinkingLevel !== "default" ? req.thinkingLevel : undefined;
+    return {
+      status,
+      responseMarkdown: markdown,
+      conversationUrl: url,
+      modeVerified: req.mode,
+      modelLabel: req.model ?? this.scenario.modelLabel ?? this.config.defaultModel ?? "Neon",
+      ...(thinkingLevelVerified ? { thinkingLevelVerified } : {}),
+      warnings,
+    };
+  }
+
   private async waitDuringFakeGeneration(
     req: ExecuteSendRequest,
     hooks: ExecuteSendHooks,
@@ -101,14 +123,9 @@ export class FakeDriver implements BrowserDriver {
           this.scenario.partialMarkdown ??
           `## 结论\n\n[Partial response before cancel for ${req.jobId}]`;
         this.conversations.set(url, partial);
-        return {
-          status: "canceled",
-          responseMarkdown: partial,
-          conversationUrl: url,
-          modeVerified: req.mode,
-          modelLabel: req.model ?? this.scenario.modelLabel ?? "2.5 Pro",
-          warnings: ["Canceled during generation; partial output captured."],
-        };
+        return this.buildFakeOutcome(req, "canceled", url, partial, [
+          "Canceled during generation; partial output captured.",
+        ]);
       }
       if (this.scenario.behavior === "slow" && elapsed === 0) {
         const chunk =
@@ -154,14 +171,7 @@ export class FakeDriver implements BrowserDriver {
     hooks.onProgress?.({ kind: "text", markdown: md, incomplete: false });
     hooks.onProgress?.({ kind: "phase", phase: "extracting", detail: `markdown_chars=${md.length}` });
 
-    return {
-      status: "done",
-      responseMarkdown: md,
-      conversationUrl: url,
-      modeVerified: req.mode,
-      modelLabel: req.model ?? this.scenario.modelLabel ?? "2.5 Pro",
-      warnings: [],
-    };
+    return this.buildFakeOutcome(req, "done", url, md, []);
   }
 
   async readConversation(conversationUrl: string): Promise<ReadConversationResult> {

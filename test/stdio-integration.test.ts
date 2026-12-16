@@ -156,7 +156,6 @@ describe("stdio MCP integration", () => {
         arguments: {
           prompt: "Draft a plan",
           intent: "plan",
-          mode: "chat",
           wait_seconds: 10,
         },
       });
@@ -164,9 +163,19 @@ describe("stdio MCP integration", () => {
       const sendJson = JSON.parse(sendText) as {
         status: string;
         job_id: string;
+        mode_requested: string;
+        mode_verified?: string;
+        model_label?: string;
+        thinking_level_requested?: string;
+        thinking_level_verified?: string;
         response_markdown: string;
       };
       assert.equal(sendJson.status, "done");
+      assert.equal(sendJson.mode_requested, "task");
+      assert.equal(sendJson.mode_verified, "task");
+      assert.equal(sendJson.model_label, "Neon");
+      assert.equal(sendJson.thinking_level_requested, "high");
+      assert.equal(sendJson.thinking_level_verified, "high");
       assert.equal(sendJson.response_markdown, "## 结论\n\nStdio roundtrip verified.");
 
       const fetchRes = await client.request(5, "tools/call", {
@@ -186,9 +195,8 @@ describe("stdio MCP integration", () => {
       const contRes = await client.request(6, "tools/call", {
         name: "gemini_send",
         arguments: {
-          prompt: "Follow-up in same thread",
-          intent: "plan",
-          mode: "chat",
+          prompt: "Follow-up review in same thread",
+          intent: "review",
           continue_last: true,
           wait_seconds: 5,
         },

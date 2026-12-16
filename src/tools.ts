@@ -156,106 +156,148 @@ function registerOpenTool(server: McpServer, deps: ToolDeps): void {
   );
 }
 
+const SEND_TOOL_INPUT_SCHEMA = {
+  prompt: z.string().min(1).describe("Structured prompt / requirements / review question."),
+  intent: z
+    .enum(["plan", "architecture", "review", "qa", "light_edit"])
+    .optional()
+    .default("light_edit")
+    .describe(
+      "Task intent. plan, architecture, review, and light_edit default to mode='task' (pass mode='chat' to override); qa is hard-locked to mode='chat'."
+    ),
+  mode: z
+    .enum(["chat", "task"])
+    .optional()
+    .describe(
+      "Gemini Web mode. Defaults to 'task' for plan/architecture/review/light_edit and 'chat' for qa. qa always requires 'chat'."
+    ),
+  task_reason: z
+    .string()
+    .optional()
+    .describe(
+      "Optional note explaining why task mode is used; passed through to the prompt envelope and recorded in job metadata when supplied."
+    ),
+  diff: z
+    .string()
+    .optional()
+    .describe("Optional git diff or patch text to embed when intent='review'."),
+  include_changed_files: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe(
+      "Auto-discover modified/staged/untracked non-sensitive workspace files in base_dir via git and upload their full code for Gemini review."
+    ),
+  include_git_diff: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe(
+      "Auto-extract sanitized git diff from base_dir (excluding sensitive files and build dirs) when explicit diff is omitted."
+    ),
+  git_base: z
+    .string()
+    .optional()
+    .describe("Optional git base ref (e.g., HEAD~1 or main) used by include_changed_files / include_git_diff."),
+  files: z
+    .array(z.string())
+    .optional()
+    .describe("Explicit file paths to include (sensitive files trigger SENSITIVE_FILE_BLOCKED)."),
+  directories: z
+    .array(z.string())
+    .optional()
+    .describe("Directories to scan recursively (noise and sensitive files skipped automatically)."),
+  base_dir: z
+    .string()
+    .optional()
+    .describe(
+      "Workspace root path on disk for resolving relative paths, git discovery, and rendering the uploaded tree. Pass when supplying relative paths or git flags."
+    ),
+  upload_strategy: z
+    .enum(["auto", "attach", "bundle"])
+    .optional()
+    .default("auto")
+    .describe("auto: native if <=10 friendly files, else Markdown context bundle + native media."),
+  include_line_numbers: z
+    .boolean()
+    .optional()
+    .describe("Add line numbers inside bundled Markdown files (defaults to true for review)."),
+  truncate_large_files: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe("Allow truncating oversized text files instead of failing with FILES_TOO_LARGE."),
+  raw_prompt: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe("Send prompt without adding structured plan/review envelope headings."),
+  language: z
+    .enum(["zh", "en", "auto"])
+    .optional()
+    .default("zh")
+    .describe("Language for structured envelope sections."),
+  conversation_url: z
+    .string()
+    .optional()
+    .describe("Resume an existing https://gemini.google.com/... conversation thread."),
+  continue_job_id: z
+    .string()
+    .optional()
+    .describe(
+      "Continue the conversation_url recorded by an earlier job_id (cannot combine with conversation_url or continue_last)."
+    ),
+  continue_last: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe(
+      "Continue the most recent job's Gemini conversation_url (cannot combine with conversation_url or continue_job_id)."
+    ),
+  reuse_current: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe("Reuse the active Gemini tab when conversation_url is omitted instead of starting a new chat."),
+  force: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe("Allow clearing existing unsent composer draft text."),
+  model: z
+    .string()
+    .optional()
+    .describe(
+      "Optional Gemini Web model label; defaults to configured defaultModel (Neon). Pass 'default' to keep the current UI model."
+    ),
+  thinking_level: z
+    .enum(["default", "low", "medium", "high", "低", "中", "高"])
+    .optional()
+    .describe(
+      "Optional Gemini Web thinking level; defaults to configured defaultThinkingLevel ('high' / 高). Applied before switching into Task mode on new threads."
+    ),
+  include_thinking: z
+    .boolean()
+    .optional()
+    .default(false)
+    .describe("Include collapsible thinking/reasoning sections in extracted Markdown."),
+  wait_seconds: z
+    .number()
+    .min(0)
+    .max(300)
+    .optional()
+    .describe(
+      "Max seconds to wait synchronously before returning 'pending' with a progress snapshot (default 60; 0 returns immediately). Never resubmit on 'pending'; poll gemini_result."
+    ),
+};
+
 function registerSendTool(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     "gemini_send",
     {
       description:
-        "Send structured requirements and batch files/directories from Antigravity to Gemini Web. Defaults to mode='task' via intent='light_edit' (and defaults to 'task' for architecture/review; explicit mode='chat' override is allowed). intent='plan' and 'qa' remain strictly locked to mode='chat'. task_reason is optional and passed through when supplied. Returns JobResult; if status is 'pending' or 'queued', poll with gemini_result(job_id).",
-      inputSchema: {
-        prompt: z.string().min(1).describe("Structured prompt / requirements / review question."),
-        intent: z
-          .enum(["plan", "architecture", "review", "qa", "light_edit"])
-          .optional()
-          .default("light_edit")
-          .describe("Task intent. light_edit/architecture/review default to mode='task'; plan and qa are hard-locked to mode='chat'."),
-        mode: z
-          .enum(["chat", "task"])
-          .optional()
-          .describe("Gemini Web mode. Defaults to 'task' for light_edit/architecture/review and 'chat' for plan/qa. Plan/qa always require 'chat'."),
-        task_reason: z
-          .string()
-          .optional()
-          .describe("Optional note explaining why task mode is used; passed through to the prompt envelope and recorded in job metadata when supplied."),
-        diff: z
-          .string()
-          .optional()
-          .describe("Optional git diff or patch text to embed when intent='review'."),
-        files: z
-          .array(z.string())
-          .optional()
-          .describe("Explicit file paths to include (sensitive files trigger SENSITIVE_FILE_BLOCKED)."),
-        directories: z
-          .array(z.string())
-          .optional()
-          .describe("Directories to scan recursively (noise and sensitive files skipped automatically)."),
-        base_dir: z
-          .string()
-          .optional()
-          .describe("Workspace root path on disk for resolving relative paths and rendering the uploaded tree. Pass when supplying relative paths."),
-        upload_strategy: z
-          .enum(["auto", "attach", "bundle"])
-          .optional()
-          .default("auto")
-          .describe("auto: native if <=10 friendly files, else Markdown context bundle + native media."),
-        include_line_numbers: z
-          .boolean()
-          .optional()
-          .describe("Add line numbers inside bundled Markdown files (defaults to true for review)."),
-        truncate_large_files: z
-          .boolean()
-          .optional()
-          .default(false)
-          .describe("Allow truncating oversized text files instead of failing with FILES_TOO_LARGE."),
-        raw_prompt: z
-          .boolean()
-          .optional()
-          .default(false)
-          .describe("Send prompt without adding structured plan/review envelope headings."),
-        language: z
-          .enum(["zh", "en", "auto"])
-          .optional()
-          .default("zh")
-          .describe("Language for structured envelope sections."),
-        conversation_url: z
-          .string()
-          .optional()
-          .describe("Resume an existing https://gemini.google.com/... conversation thread."),
-        continue_job_id: z
-          .string()
-          .optional()
-          .describe("Continue the conversation_url recorded by an earlier job_id (cannot combine with conversation_url or continue_last)."),
-        continue_last: z
-          .boolean()
-          .optional()
-          .default(false)
-          .describe("Continue the most recent job's Gemini conversation_url (cannot combine with conversation_url or continue_job_id)."),
-        reuse_current: z
-          .boolean()
-          .optional()
-          .default(false)
-          .describe("Reuse the active Gemini tab when conversation_url is omitted instead of starting a new chat."),
-        force: z
-          .boolean()
-          .optional()
-          .default(false)
-          .describe("Allow clearing existing unsent composer draft text."),
-        model: z
-          .string()
-          .optional()
-          .describe("Optional Gemini Web model label; ALWAYS omit unless the user explicitly specified a model name (never guess a label)."),
-        include_thinking: z
-          .boolean()
-          .optional()
-          .default(false)
-          .describe("Include collapsible thinking/reasoning sections in extracted Markdown."),
-        wait_seconds: z
-          .number()
-          .min(0)
-          .max(300)
-          .optional()
-          .describe("Max seconds to wait synchronously before returning 'pending' with a progress snapshot (default 60; 0 returns immediately). Never resubmit on 'pending'; poll gemini_result."),
-      },
+        "Send structured requirements and core/modified project files or git diffs from Antigravity to Gemini Web. plan, architecture, review, and light_edit default to mode='task', model='Neon', thinking_level='high' (高); qa is hard-locked to mode='chat'. Use include_changed_files=true / include_git_diff=true to upload edited project files for review. Returns JobResult; if status is 'pending' or 'queued', poll with gemini_result(job_id).",
+      inputSchema: SEND_TOOL_INPUT_SCHEMA,
     },
     async (args) => {
       try {

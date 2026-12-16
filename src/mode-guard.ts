@@ -1,10 +1,38 @@
-import { Intent, McpToolError, Mode, SelectorsConfig } from "./types.js";
+import { Intent, McpToolError, Mode, SelectorsConfig, ThinkingLevel } from "./types.js";
 
-export const LOCKED_CHAT_INTENTS = new Set<Intent>(["plan", "qa"]);
-export const TASK_DEFAULT_INTENTS = new Set<Intent>(["light_edit", "architecture", "review"]);
+export const LOCKED_CHAT_INTENTS = new Set<Intent>(["qa"]);
+export const TASK_DEFAULT_INTENTS = new Set<Intent>([
+  "plan",
+  "architecture",
+  "review",
+  "light_edit",
+]);
 
 export function getDefaultModeForIntent(intent: Intent): Mode {
   return LOCKED_CHAT_INTENTS.has(intent) ? "chat" : "task";
+}
+
+export function normalizeThinkingLevel(raw: unknown): ThinkingLevel | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  const normalized = String(raw).trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === "default" || normalized === "keep" || normalized === "auto") {
+    return "default";
+  }
+  if (normalized === "low" || normalized === "低") {
+    return "low";
+  }
+  if (normalized === "medium" || normalized === "med" || normalized === "中") {
+    return "medium";
+  }
+  if (normalized === "high" || normalized === "高") {
+    return "high";
+  }
+  throw new McpToolError(
+    "INVALID_INPUT",
+    `Unsupported thinking_level "${String(raw)}". Expected default, low (低), medium (中), or high (高).`,
+    { hint: 'Pass one of: "high", "medium", "low", or "default".' }
+  );
 }
 
 export function validateRequestedMode(params: {
@@ -19,9 +47,9 @@ export function validateRequestedMode(params: {
     if (LOCKED_CHAT_INTENTS.has(params.intent)) {
       throw new McpToolError(
         "MODE_GUARD_BLOCKED",
-        `Intent "${params.intent}" is hard-locked to mode="chat" to avoid autonomous sub-agent drift during planning and lightweight Q&A.`,
+        `Intent "${params.intent}" is hard-locked to mode="chat" for lightweight quick Q&A.`,
         {
-          hint: 'Keep mode="chat" for plan and qa. Only intent="light_edit", "architecture", or "review" may use mode="task".',
+          hint: 'Keep mode="chat" for qa. Only intent="plan", "architecture", "review", or "light_edit" may use mode="task".',
         }
       );
     }

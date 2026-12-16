@@ -3,11 +3,11 @@
   "name": "gemini-web",
   "displayName": "Gemini Web MCP",
   "version": "0.1.0",
-  "description": "Local CDP-backed MCP bridge for delegating planning, architecture reviews, QA, and context-bundled workspace files to Gemini Web with deterministic stream verdicts and Sidecar observability.",
+  "description": "Local CDP-backed MCP bridge for delegating core-file planning, architecture design, post-edit code reviews, and QA to Gemini Web (default Task mode, Neon model, High thinking) with Sidecar observability.",
   "repository": "https://github.com/hoshinohatsuka/Gemini-MCP",
   "suggestedPrompts": [
-    "Check Gemini Web readiness with gemini_status and review our architecture (default task mode)",
-    "Review the current git diff via gemini_send(intent='review') with optional task_reason",
-    "Send a step-by-step planning request via gemini_send(intent='plan') in locked chat mode"
+    "Check Gemini Web readiness with gemini_status (confirm Neon + high thinking defaults)",
+    "Upload core project files via gemini_send(intent='plan') in default Task mode with Neon and high thinking",
+    "Upload locally modified files and git diff for review via gemini_send(intent='review', continue_last=true, include_changed_files=true, include_git_diff=true)"
   ]
 }

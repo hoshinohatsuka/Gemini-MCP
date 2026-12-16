@@ -2,9 +2,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { ensureRuntimeDirs } from "./config.js";
 import { raceWithTimeout } from "./fs-utils.js";
-import { prepareUploads } from "./bundle.js";
 import { BrowserDriver, ExecuteSendHooks } from "./driver.js";
-import { buildPromptEnvelope } from "./envelope.js";
+import { prepareSendSubmission, PreparedSubmission } from "./git-context.js";
 import {
   assembleJobResult,
   buildStatusSentinel,
@@ -35,6 +34,7 @@ import {
   Logger,
   McpToolError,
   SendInput,
+  ThinkingLevel,
   toJobError,
 } from "./types.js";
 
@@ -46,6 +46,9 @@ interface ActiveTask {
   reuseCurrent: boolean;
   force: boolean;
   model?: string;
+  modelExplicit: boolean;
+  thinkingLevel?: ThinkingLevel;
+  thinkingLevelExplicit: boolean;
   canceled: boolean;
   settled: boolean;
   responseMarkdown?: string;
@@ -259,37 +262,26 @@ export class JobManager {
     const artifactDir = path.join(this.runsDir, jobId);
     fs.mkdirSync(artifactDir, { recursive: true });
 
-    let prepared;
+    let submission: PreparedSubmission;
     try {
-      const extraBudgetBytes = input.diff ? Buffer.byteLength(input.diff, "utf8") : 0;
-      const includeLineNumbers = input.include_line_numbers ?? input.intent === "review";
-      prepared = prepareUploads({
-        files: input.files,
-        directories: input.directories,
-        baseDir: input.base_dir,
-        strategy: input.upload_strategy,
-        includeLineNumbers,
-        truncateLargeFiles: input.truncate_large_files,
+      submission = await prepareSendSubmission({
+        input,
         artifactDir,
         config: this.config,
-        extraBudgetBytes,
       });
     } catch (err) {
       fs.rmSync(artifactDir, { recursive: true, force: true });
       throw err;
     }
-
-    const taskReason = input.task_reason?.trim() || undefined;
-    const finalPrompt = buildPromptEnvelope({
-      prompt: input.prompt,
-      intent: input.intent,
+    const {
+      prepared,
+      finalPrompt,
       taskReason,
-      diff: input.diff,
-      language: input.language,
-      files: prepared.files,
-      strategyUsed: prepared.upload_summary.strategy_used,
-      rawPrompt: input.raw_prompt,
-    });
+      effectiveModel,
+      modelExplicit,
+      effectiveThinkingLevel,
+      thinkingLevelExplicit,
+    } = submission;
 
     const enqueuedAtMs = Date.now();
     const nowIso = new Date(enqueuedAtMs).toISOString();
@@ -307,6 +299,9 @@ export class JobManager {
       intent: input.intent,
       mode_requested: validatedMode,
       ...(taskReason ? { task_reason: taskReason } : {}),
+      ...(effectiveThinkingLevel && effectiveThinkingLevel !== "default"
+        ? { thinking_level_requested: effectiveThinkingLevel }
+        : {}),
       upload_summary: prepared.upload_summary,
       files: prepared.files,
       skipped_files: prepared.skipped_files,
@@ -342,7 +337,10 @@ export class JobManager {
       conversationUrl: resolvedTarget.conversationUrl,
       reuseCurrent: input.reuse_current,
       force: input.force,
-      model: input.model,
+      model: effectiveModel,
+      modelExplicit,
+      thinkingLevel: effectiveThinkingLevel,
+      thinkingLevelExplicit,
       canceled: false,
       settled: false,
       enqueuedAtMs,
@@ -464,6 +462,9 @@ export class JobManager {
           reuseCurrent: task.reuseCurrent,
           force: task.force,
           model: task.model,
+          modelExplicit: task.modelExplicit,
+          thinkingLevel: task.thinkingLevel,
+          thinkingLevelExplicit: task.thinkingLevelExplicit,
           includeThinking: task.meta.include_thinking,
         },
         this.buildDriverHooks(task)
@@ -472,6 +473,9 @@ export class JobManager {
       task.meta.status = outcome.status;
       task.meta.mode_verified = outcome.modeVerified;
       if (outcome.modelLabel) task.meta.model_label = outcome.modelLabel;
+      if (outcome.thinkingLevelVerified) {
+        task.meta.thinking_level_verified = outcome.thinkingLevelVerified;
+      }
       if (outcome.conversationUrl) task.meta.conversation_url = outcome.conversationUrl;
       if (outcome.warnings.length > 0) task.meta.warnings.push(...outcome.warnings);
       task.meta.timing.run_ms = Date.now() - task.startedAtMs;

@@ -33,6 +33,8 @@ export interface DoctorReport {
     cdp_url?: string;
     base_url?: string;
     allow_task_mode?: boolean;
+    default_model?: string;
+    default_thinking_level?: string;
     home_dir?: string;
     layers?: ConfigLayerInfo[];
     provenance?: ConfigProvenanceEntry[];
@@ -222,6 +224,10 @@ export async function runDoctor(options: Partial<DoctorOptions> = {}): Promise<D
       cdp_url: config.cdpUrl,
       base_url: config.baseUrl,
       allow_task_mode: config.allowTaskMode,
+      ...(config.defaultModel ? { default_model: config.defaultModel } : {}),
+      ...(config.defaultThinkingLevel
+        ? { default_thinking_level: config.defaultThinkingLevel }
+        : {}),
       home_dir: config.homeDir,
       layers: config.configLayers,
       provenance: config.configProvenance,
@@ -243,7 +249,9 @@ export function formatDoctorText(report: DoctorReport): string {
     `Config: ${report.config.ok ? report.config.source : `ERROR: ${report.config.error}`}`,
   ];
   if (report.config.cdp_url) {
-    lines.push(`CDP URL: ${report.config.cdp_url} (allowTaskMode=${String(report.config.allow_task_mode)})`);
+    lines.push(
+      `CDP URL: ${report.config.cdp_url} (allowTaskMode=${String(report.config.allow_task_mode)}, defaultModel=${report.config.default_model ?? "auto"}, defaultThinking=${report.config.default_thinking_level ?? "default"})`
+    );
   }
   lines.push(
     `Runtime dirs: ${report.runtime_dirs.ok ? report.runtime_dirs.runs_dir : `ERROR: ${report.runtime_dirs.error}`}`

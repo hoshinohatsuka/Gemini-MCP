@@ -182,39 +182,31 @@ export function buildStatusSentinel(meta: JobMeta): JobStatusSentinel | null {
     ...(meta.conversation_url ? { conversation_url: meta.conversation_url } : {}),
     ...(meta.mode_verified ? { mode_verified: meta.mode_verified } : {}),
     ...(meta.model_label ? { model_label: meta.model_label } : {}),
+    ...(meta.thinking_level_requested
+      ? { thinking_level_requested: meta.thinking_level_requested }
+      : {}),
+    ...(meta.thinking_level_verified
+      ? { thinking_level_verified: meta.thinking_level_verified }
+      : {}),
     warnings: [...meta.warnings],
     ...(meta.error ? { error: meta.error } : {}),
   };
 }
 
 function mergeSentinelIntoMeta(meta: JobMeta, sentinel: JobStatusSentinel): boolean {
-  if (
-    meta.status !== "running" &&
-    meta.status !== "queued" &&
-    meta.status !== "pending"
-  ) {
+  if (meta.status !== "running" && meta.status !== "queued" && meta.status !== "pending") {
     return false;
   }
   meta.status = sentinel.status;
-  meta.finished_at = meta.finished_at ?? sentinel.finished_at;
-  if (sentinel.conversation_url && !meta.conversation_url) {
-    meta.conversation_url = sentinel.conversation_url;
-  }
-  if (sentinel.mode_verified && !meta.mode_verified) {
-    meta.mode_verified = sentinel.mode_verified;
-  }
-  if (sentinel.model_label && !meta.model_label) {
-    meta.model_label = sentinel.model_label;
-  }
-  if (sentinel.error && !meta.error) {
-    meta.error = sentinel.error;
-  }
-  if (sentinel.warnings?.length) {
-    for (const warning of sentinel.warnings) {
-      if (!meta.warnings.includes(warning)) {
-        meta.warnings.push(warning);
-      }
-    }
+  meta.finished_at ??= sentinel.finished_at;
+  meta.conversation_url ??= sentinel.conversation_url;
+  meta.mode_verified ??= sentinel.mode_verified;
+  meta.model_label ??= sentinel.model_label;
+  meta.thinking_level_requested ??= sentinel.thinking_level_requested;
+  meta.thinking_level_verified ??= sentinel.thinking_level_verified;
+  meta.error ??= sentinel.error;
+  for (const warning of sentinel.warnings ?? []) {
+    if (!meta.warnings.includes(warning)) meta.warnings.push(warning);
   }
   return true;
 }
@@ -467,6 +459,12 @@ export function assembleJobResult(params: {
     ...(meta.mode_verified ? { mode_verified: meta.mode_verified } : {}),
     ...(meta.task_reason ? { task_reason: meta.task_reason } : {}),
     ...(meta.model_label ? { model_label: meta.model_label } : {}),
+    ...(meta.thinking_level_requested
+      ? { thinking_level_requested: meta.thinking_level_requested }
+      : {}),
+    ...(meta.thinking_level_verified
+      ? { thinking_level_verified: meta.thinking_level_verified }
+      : {}),
     ...(needsUserAction ? { needs_user_action: needsUserAction } : {}),
     upload_summary: meta.upload_summary,
     files: meta.files,

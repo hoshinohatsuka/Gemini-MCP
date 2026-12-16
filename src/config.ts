@@ -2,11 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { normalizeThinkingLevel } from "./mode-guard.js";
 import {
   AppConfig,
   ConfigLayerInfo,
   ConfigProvenanceEntry,
   Logger,
+  ThinkingLevel,
 } from "./types.js";
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -73,7 +75,13 @@ function recordObjectProvenance(
   filePath?: string
 ): void {
   const meta = filePath ? { path: filePath } : {};
-  for (const key of ["cdpUrl", "baseUrl", "allowTaskMode"]) {
+  for (const key of [
+    "cdpUrl",
+    "baseUrl",
+    "allowTaskMode",
+    "defaultModel",
+    "defaultThinkingLevel",
+  ]) {
     if (layer[key] !== undefined) {
       provenance.set(key, { key, value: layer[key], source, ...meta });
     }
@@ -176,8 +184,24 @@ function resolveEnvKeys(overrideEnv: NodeJS.ProcessEnv): string[] {
     "GEMINI_CDP_URL",
     "GEMINI_BASE_URL",
     "GEMINI_ALLOW_TASK_MODE",
+    "GEMINI_DEFAULT_MODEL",
+    "GEMINI_DEFAULT_THINKING_LEVEL",
     "GEMINI_ALLOWED_ROOTS",
   ].filter((k) => Boolean(overrideEnv[k]?.trim()));
+}
+
+function resolveDefaultModelSetting(
+  mergedValue: unknown,
+  overrideEnv: NodeJS.ProcessEnv
+): string | undefined {
+  const envModel = overrideEnv.GEMINI_DEFAULT_MODEL?.trim();
+  const rawModel =
+    envModel !== undefined
+      ? envModel
+      : typeof mergedValue === "string"
+        ? mergedValue.trim()
+        : "Neon";
+  return !rawModel || rawModel.toLowerCase() === "default" ? undefined : rawModel;
 }
 
 function applyEnvSettings(
@@ -190,37 +214,55 @@ function applyEnvSettings(
   cdpUrl: string;
   baseUrl: string;
   allowTaskMode: boolean;
+  defaultModel?: string;
+  defaultThinkingLevel?: ThinkingLevel;
   allowedRoots: string[];
 } {
-  const envHome = overrideEnv.GEMINI_MCP_HOME?.trim();
-  const homeDir = path.resolve(envHome || path.join(os.homedir(), ".gemini-mcp"));
-  const envProfile = overrideEnv.GEMINI_CHROME_PROFILE?.trim();
-  const chromeProfileDir = path.resolve(
-    envProfile || path.join(overrideEnv.LOCALAPPDATA ?? os.homedir(), "Gemini-MCP", "chrome-profile")
+  const homeDir = path.resolve(
+    overrideEnv.GEMINI_MCP_HOME?.trim() || path.join(os.homedir(), ".gemini-mcp")
   );
-  const envCdp = overrideEnv.GEMINI_CDP_URL?.trim();
-  const cdpUrl = envCdp || String(merged.cdpUrl ?? "http://127.0.0.1:9222");
-  const envBase = overrideEnv.GEMINI_BASE_URL?.trim();
-  const baseUrl = envBase || String(merged.baseUrl ?? "https://gemini.google.com/app");
+  const chromeProfileDir = path.resolve(
+    overrideEnv.GEMINI_CHROME_PROFILE?.trim() ||
+      path.join(overrideEnv.LOCALAPPDATA ?? os.homedir(), "Gemini-MCP", "chrome-profile")
+  );
+  const cdpUrl = overrideEnv.GEMINI_CDP_URL?.trim() || String(merged.cdpUrl ?? "http://127.0.0.1:9222");
+  const baseUrl =
+    overrideEnv.GEMINI_BASE_URL?.trim() || String(merged.baseUrl ?? "https://gemini.google.com/app");
   const allowTaskMode = parseAllowTaskMode(merged.allowTaskMode, overrideEnv);
+  const defaultModel = resolveDefaultModelSetting(merged.defaultModel, overrideEnv);
+  const rawThinking =
+    overrideEnv.GEMINI_DEFAULT_THINKING_LEVEL?.trim() || merged.defaultThinkingLevel || "high";
+  const defaultThinkingLevel = normalizeThinkingLevel(rawThinking) ?? "high";
   const allowedRoots = parseAllowedRoots(overrideEnv.GEMINI_ALLOWED_ROOTS);
 
-  const setEnvProv = (key: string, value: unknown, envName: string, fallbackSource?: "builtin") => {
-    const isSet = Boolean(overrideEnv[envName]?.trim());
-    if (isSet) {
+  const envEntries: Array<[string, unknown, string, "builtin"?]> = [
+    ["cdpUrl", cdpUrl, "GEMINI_CDP_URL"],
+    ["baseUrl", baseUrl, "GEMINI_BASE_URL"],
+    ["allowTaskMode", allowTaskMode, "GEMINI_ALLOW_TASK_MODE"],
+    ["defaultModel", defaultModel, "GEMINI_DEFAULT_MODEL"],
+    ["defaultThinkingLevel", defaultThinkingLevel, "GEMINI_DEFAULT_THINKING_LEVEL"],
+    ["homeDir", homeDir, "GEMINI_MCP_HOME", "builtin"],
+    ["chromeProfileDir", chromeProfileDir, "GEMINI_CHROME_PROFILE", "builtin"],
+    ["allowedRoots", allowedRoots, "GEMINI_ALLOWED_ROOTS"],
+  ];
+  for (const [key, value, envName, fallbackSource] of envEntries) {
+    if (overrideEnv[envName]?.trim()) {
       provenance.set(key, { key, value, source: "env", path: envName });
     } else if (fallbackSource) {
       provenance.set(key, { key, value, source: fallbackSource });
     }
-  };
-  setEnvProv("cdpUrl", cdpUrl, "GEMINI_CDP_URL");
-  setEnvProv("baseUrl", baseUrl, "GEMINI_BASE_URL");
-  setEnvProv("allowTaskMode", allowTaskMode, "GEMINI_ALLOW_TASK_MODE");
-  setEnvProv("homeDir", homeDir, "GEMINI_MCP_HOME", "builtin");
-  setEnvProv("chromeProfileDir", chromeProfileDir, "GEMINI_CHROME_PROFILE", "builtin");
-  setEnvProv("allowedRoots", allowedRoots, "GEMINI_ALLOWED_ROOTS");
+  }
 
-  return { homeDir, chromeProfileDir, cdpUrl, baseUrl, allowTaskMode, allowedRoots };
+  return {
+    homeDir,
+    chromeProfileDir,
+    cdpUrl,
+    baseUrl,
+    allowTaskMode,
+    defaultModel,
+    defaultThinkingLevel,
+    allowedRoots,
+  };
 }
 
 export function loadConfig(overrideEnv: NodeJS.ProcessEnv = process.env): AppConfig {

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -379,13 +380,76 @@ describe("JobManager", () => {
     );
   });
 
-  it("defaults architecture, review, and light_edit to task mode and preserves optional task_reason", async () => {
+  it("defaults plan to task mode with Neon + high thinking, and runs core-file plan -> changed-file review loop", async () => {
     const driver = new FakeDriver(config, {
       behavior: "fast",
       delayMs: 5,
       replyMarkdown: "## 结论\n\nTask mode verified.",
     });
     const manager = new JobManager(config, driver, createLogger(homeDir));
+
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-mcp-job-git-"));
+    try {
+      fs.mkdirSync(path.join(repoDir, "src"), { recursive: true });
+      fs.writeFileSync(path.join(repoDir, "src", "core.ts"), "export const a = 1;\n", "utf8");
+      execFileSync("git", ["init"], { cwd: repoDir, stdio: "ignore", windowsHide: true });
+      execFileSync("git", ["config", "user.email", "test@example.com"], {
+        cwd: repoDir,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      execFileSync("git", ["config", "user.name", "Tester"], {
+        cwd: repoDir,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      execFileSync("git", ["add", "-A"], { cwd: repoDir, stdio: "ignore", windowsHide: true });
+      execFileSync("git", ["commit", "-m", "init"], {
+        cwd: repoDir,
+        stdio: "ignore",
+        windowsHide: true,
+      });
+
+      const planJob = await manager.submit({
+        ...makeBaseInput({ intent: "plan", base_dir: repoDir, files: ["src/core.ts"] }),
+        mode: undefined,
+        wait_seconds: 5,
+      });
+      assert.equal(planJob.status, "done");
+      assert.equal(planJob.mode_requested, "task");
+      assert.equal(planJob.mode_verified, "task");
+      assert.equal(planJob.model_label, "Neon");
+      assert.equal(planJob.thinking_level_requested, "high");
+      assert.equal(planJob.thinking_level_verified, "high");
+      assert.equal(planJob.files.length, 1);
+
+      // Local edit after plan
+      fs.writeFileSync(path.join(repoDir, "src", "core.ts"), "export const a = 42;\n", "utf8");
+
+      const reviewJob = await manager.submit({
+        ...makeBaseInput({
+          intent: "review",
+          prompt: "Review local edits",
+          continue_last: true,
+          base_dir: repoDir,
+          include_changed_files: true,
+          include_git_diff: true,
+        }),
+        mode: undefined,
+        wait_seconds: 5,
+      });
+      assert.equal(reviewJob.status, "done");
+      assert.equal(reviewJob.mode_requested, "task");
+      assert.equal(reviewJob.mode_verified, "task");
+      assert.equal(reviewJob.conversation_url, planJob.conversation_url);
+      assert.equal(reviewJob.model_label, "Neon");
+      assert.equal(reviewJob.thinking_level_requested, "high");
+      assert.ok(reviewJob.files.some((f) => f.path === "src/core.ts"));
+      const reviewPrompt = fs.readFileSync(path.join(reviewJob.artifact_dir, "prompt.md"), "utf8");
+      assert.ok(reviewPrompt.includes("+export const a = 42;"));
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
 
     const archJob = await manager.submit({
       ...makeBaseInput({ intent: "architecture", task_reason: "需要深度分析" }),
@@ -398,14 +462,6 @@ describe("JobManager", () => {
     assert.equal(archJob.task_reason, "需要深度分析");
     const promptMd = fs.readFileSync(path.join(archJob.artifact_dir, "prompt.md"), "utf8");
     assert.ok(promptMd.includes("## Task 原因说明\n需要深度分析"));
-
-    const reviewNoReason = await manager.submit({
-      ...makeBaseInput({ intent: "review" }),
-      mode: undefined,
-      wait_seconds: 5,
-    });
-    assert.equal(reviewNoReason.mode_requested, "task");
-    assert.equal(reviewNoReason.task_reason, undefined);
 
     const qaDefault = await manager.submit({
       ...makeBaseInput({ intent: "qa" }),

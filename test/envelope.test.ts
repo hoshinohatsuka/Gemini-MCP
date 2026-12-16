@@ -26,6 +26,7 @@ describe("envelope", () => {
     });
 
     assert.ok(out.includes("没有本地文件系统或终端访问权限"));
+    assert.ok(out.includes("随附的项目核心文件内容"));
     assert.ok(out.includes("## 结论"));
     assert.ok(out.includes("## 方案与架构"));
     assert.ok(out.includes("## 分步实施计划"));

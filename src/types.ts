@@ -1,5 +1,6 @@
 export type Intent = "plan" | "architecture" | "review" | "qa" | "light_edit";
 export type Mode = "chat" | "task";
+export type ThinkingLevel = "default" | "low" | "medium" | "high";
 export type UploadStrategy = "auto" | "attach" | "bundle";
 export type OutputLanguage = "zh" | "en" | "auto";
 export type JobStatus =
@@ -127,6 +128,11 @@ export interface SelectorsConfig {
   chatForbiddenActiveLabels: string[];
   activeChipSelectors: string[];
   modelPickerButton: string[];
+  modelMenuItemSelectors?: string[];
+  thinkingMenuTriggerLabels?: string[];
+  thinkingLowLabels?: string[];
+  thinkingMediumLabels?: string[];
+  thinkingHighLabels?: string[];
   uploadTrigger: string[];
   uploadMenuItemLabels: string[];
   fileInput: string[];
@@ -154,6 +160,8 @@ export interface AppConfig {
   cdpUrl: string;
   baseUrl: string;
   allowTaskMode: boolean;
+  defaultModel?: string;
+  defaultThinkingLevel?: ThinkingLevel;
   homeDir: string;
   chromeProfileDir: string;
   allowedRoots: string[];
@@ -216,6 +224,10 @@ export interface SendInput {
   reuse_current: boolean;
   force: boolean;
   model?: string;
+  thinking_level?: ThinkingLevel | "低" | "中" | "高";
+  include_changed_files?: boolean;
+  include_git_diff?: boolean;
+  git_base?: string;
   include_thinking: boolean;
   wait_seconds?: number;
 }
@@ -289,6 +301,8 @@ export interface JobResult {
   mode_verified?: Mode;
   task_reason?: string;
   model_label?: string;
+  thinking_level_requested?: ThinkingLevel;
+  thinking_level_verified?: string;
   needs_user_action?: "login_required" | "human_verification_required";
   upload_summary?: UploadSummary;
   files: FileManifestEntry[];
@@ -312,6 +326,8 @@ export interface JobStatusSentinel {
   conversation_url?: string;
   mode_verified?: Mode;
   model_label?: string;
+  thinking_level_requested?: ThinkingLevel;
+  thinking_level_verified?: string;
   warnings?: string[];
   error?: JobError;
 }
@@ -326,6 +342,8 @@ export interface JobMeta {
   mode_verified?: Mode;
   task_reason?: string;
   model_label?: string;
+  thinking_level_requested?: ThinkingLevel;
+  thinking_level_verified?: string;
   upload_summary: UploadSummary;
   files: FileManifestEntry[];
   skipped_files: SkippedFileEntry[];
@@ -368,6 +386,8 @@ export interface StatusReport {
   observed_mode?: Mode | "unknown";
   observed_active_chips: string[];
   model_label?: string;
+  default_model?: string;
+  default_thinking_level?: ThinkingLevel;
   allow_task_mode: boolean;
   config_source: string;
   home_dir: string;

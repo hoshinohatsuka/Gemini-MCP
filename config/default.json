@@ -2,6 +2,8 @@
   "cdpUrl": "http://127.0.0.1:9222",
   "baseUrl": "https://gemini.google.com/app",
   "allowTaskMode": true,
+  "defaultModel": "Neon",
+  "defaultThinkingLevel": "high",
   "limits": {
     "maxQueueSize": 3,
     "maxNativeFiles": 10,
@@ -171,6 +173,35 @@
       "bard-mode-switcher button",
       "button[aria-label*='模型']",
       "button[aria-label*='model']"
+    ],
+    "modelMenuItemSelectors": [
+      "gem-menu[data-test-id='gem-mode-menu'] gem-menu-item[role='menuitemradio']",
+      "gem-menu-item[role='menuitemradio']",
+      "[role='menuitemradio']",
+      "[role='menuitem']",
+      "[role='option']",
+      "button.mat-mdc-menu-item"
+    ],
+    "thinkingMenuTriggerLabels": [
+      "思考等级",
+      "思考程度",
+      "Thinking level",
+      "Thinking"
+    ],
+    "thinkingLowLabels": [
+      "低",
+      "快速、高效",
+      "Low"
+    ],
+    "thinkingMediumLabels": [
+      "中",
+      "深度适中",
+      "Medium"
+    ],
+    "thinkingHighLabels": [
+      "高",
+      "超级详尽",
+      "High"
     ],
     "uploadTrigger": [
       "button[aria-label*='上传和工具']",

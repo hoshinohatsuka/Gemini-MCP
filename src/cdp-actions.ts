@@ -7,7 +7,6 @@ import {
   detectExistingThreadMode,
   dismissBenignOverlayAndRetry,
   firstVisible,
-  readModelLabel,
   readObservedActiveChips,
   sleep,
   throwIfAuthOrCaptcha,
@@ -54,7 +53,7 @@ export async function assertReadyAndLoggedIn(
   );
 }
 
-async function clickChatModeButton(page: Page, selectors: SelectorsConfig): Promise<boolean> {
+export async function clickChatModeButton(page: Page, selectors: SelectorsConfig): Promise<boolean> {
   const chatLabels = selectors.chatModeLabels ?? ["对话", "Chat"];
   const candidates = page.locator("button:not(model-response button):not(bard-sidenav button)");
   const btnCount = await candidates.count().catch(() => 0);
@@ -64,7 +63,18 @@ async function clickChatModeButton(page: Page, selectors: SelectorsConfig): Prom
     const text = (await btn.innerText().catch(() => "")) || "";
     const aria = (await btn.getAttribute("aria-label").catch(() => "")) || "";
     if (matchesAnyLabel(text, chatLabels) || matchesAnyLabel(aria, chatLabels)) {
-      await btn.click({ timeout: 3000 }).catch(() => {});
+      try {
+        await btn.click({ timeout: 3000 });
+      } catch {
+        const retried = await dismissBenignOverlayAndRetry(
+          page,
+          btn,
+          selectors,
+          undefined,
+          "clickChatModeButton"
+        );
+        if (!retried) return false;
+      }
       await sleep(350);
       return true;
     }
@@ -236,68 +246,6 @@ export async function ensureMode(
   }
 
   return finalCheck.mode;
-}
-
-export async function switchModelIfRequested(
-  page: Page,
-  selectors: SelectorsConfig,
-  modelName: string,
-  artifactDir: string
-): Promise<string | undefined> {
-  const picker = await firstVisible(page, selectors.modelPickerButton);
-  if (!picker) {
-    const artifacts = await captureFailureArtifacts(
-      page,
-      selectors,
-      artifactDir,
-      "model-picker-missing"
-    );
-    throw new McpToolError(
-      "MODEL_SWITCH_FAILED",
-      `Could not locate Gemini model picker to select "${modelName}".`,
-      { artifacts }
-    );
-  }
-
-  const currentLabel = await readModelLabel(page, selectors);
-  if (currentLabel && currentLabel.toLowerCase().includes(modelName.trim().toLowerCase())) {
-    return currentLabel;
-  }
-
-  await picker.click({ timeout: 3000 });
-  await sleep(400);
-
-  const items = page.locator("[role='menuitem'], [role='option'], button.mat-mdc-menu-item");
-  const count = await items.count().catch(() => 0);
-  let matched = false;
-  for (let i = 0; i < count; i++) {
-    const item = items.nth(i);
-    if (!(await item.isVisible().catch(() => false))) continue;
-    const text = (await item.innerText().catch(() => "")).trim();
-    if (text.toLowerCase().includes(modelName.trim().toLowerCase())) {
-      await item.click({ timeout: 3000 });
-      matched = true;
-      break;
-    }
-  }
-
-  if (!matched) {
-    await page.keyboard.press("Escape").catch(() => {});
-    const artifacts = await captureFailureArtifacts(
-      page,
-      selectors,
-      artifactDir,
-      "model-not-found"
-    );
-    throw new McpToolError(
-      "MODEL_SWITCH_FAILED",
-      `Model "${modelName}" was not found in Gemini model picker menu.`,
-      { artifacts }
-    );
-  }
-
-  await sleep(400);
-  return (await readModelLabel(page, selectors)) ?? modelName;
 }
 
 async function tryAttachViaUploadMenu(

@@ -8,10 +8,10 @@ import { JobManager } from "./jobs.js";
 import { registerTools } from "./tools.js";
 
 const SERVER_INSTRUCTIONS = [
-  "Workflow for delegating planning, architecture reviews, and QA to Gemini Web:",
+  "Workflow for delegating core-file planning, architecture reviews, and post-edit code reviews to Gemini Web:",
   "1. Check readiness with gemini_status first; if Chrome CDP is unreachable, call gemini_open(start_if_needed=true).",
-  "2. Mode rules: intent='light_edit' (default), 'architecture', and 'review' default to mode='task' (pass mode='chat' to override). intent='plan' and 'qa' are strictly locked to mode='chat'—never pass mode='task' for plan or qa. task_reason is optional and passed through when supplied.",
-  "3. Attach workspace context via files / directories (and set base_dir when using relative paths). Omit `model` unless the user explicitly names one.",
+  "2. Mode & model defaults: intent='plan', 'architecture', 'review', and 'light_edit' ALL default to mode='task' (pass mode='chat' to override), model='Neon', and thinking_level='high' (高). Only intent='qa' is strictly locked to mode='chat'—never pass mode='task' for qa. task_reason is optional and passed through when supplied.",
+  "3. Core-file planning -> local edits -> changed-file review loop: send core files via files/directories + base_dir with intent='plan' (default task mode), implement changes locally, then call gemini_send(intent='review', continue_last=true, include_changed_files=true, include_git_diff=true, base_dir=...) to upload edited code and diff on the same Task thread.",
   "4. If gemini_send returns status 'pending' or 'queued', do NOT re-submit gemini_send; wait with gemini_result(job_id, wait_seconds=30) or pass observe_only=true for a bounded <=8 KiB progress snapshot.",
   "5. Reuse conversation_url, continue_job_id, continue_last=true, or reuse_current=true for follow-up turns in the same thread; gemini_result() also defaults to the latest job when job_id is omitted.",
   "6. Never attempt to bypass LOGIN_REQUIRED or HUMAN_VERIFICATION_REQUIRED; when needs_user_action or recovery.requires_user_action is true, ask the user to sign in or finish verification in the visible Chrome window.",

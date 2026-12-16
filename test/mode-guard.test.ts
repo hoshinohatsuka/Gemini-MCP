@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   filterObservedChips,
   matchesAnyLabel,
+  normalizeThinkingLevel,
   validateRequestedMode,
   verifyObservedMode,
 } from "../src/mode-guard.js";
@@ -23,8 +24,8 @@ const SELECTORS = {
 };
 
 describe("mode-guard", () => {
-  it("defaults light_edit, architecture, and review to task mode and locks plan and qa to chat mode", () => {
-    for (const intent of ["light_edit", "architecture", "review"] as const) {
+  it("defaults plan, architecture, review, and light_edit to task mode and locks qa to chat mode", () => {
+    for (const intent of ["plan", "architecture", "review", "light_edit"] as const) {
       assert.equal(
         validateRequestedMode({ intent, allowTaskMode: true }),
         "task",
@@ -37,28 +38,37 @@ describe("mode-guard", () => {
       );
     }
 
-    for (const intent of ["plan", "qa"] as const) {
-      assert.equal(
-        validateRequestedMode({ intent, allowTaskMode: true }),
-        "chat",
-        `Expected ${intent} to default to chat`
-      );
-    }
+    assert.equal(
+      validateRequestedMode({ intent: "qa", allowTaskMode: true }),
+      "chat",
+      "Expected qa to default to chat"
+    );
   });
 
-  it("hard-blocks task mode for plan and qa intents", () => {
-    for (const intent of ["plan", "qa"] as const) {
-      assert.throws(
-        () =>
-          validateRequestedMode({
-            intent,
-            mode: "task",
-            taskReason: "Try letting web agent act autonomously",
-            allowTaskMode: true,
-          }),
-        (err: unknown) => err instanceof McpToolError && err.code === "MODE_GUARD_BLOCKED"
-      );
-    }
+  it("hard-blocks task mode for qa intent only", () => {
+    assert.throws(
+      () =>
+        validateRequestedMode({
+          intent: "qa",
+          mode: "task",
+          taskReason: "Try letting web agent act autonomously",
+          allowTaskMode: true,
+        }),
+      (err: unknown) => err instanceof McpToolError && err.code === "MODE_GUARD_BLOCKED"
+    );
+  });
+
+  it("normalizes Chinese and English thinking levels cleanly", () => {
+    assert.equal(normalizeThinkingLevel(undefined), undefined);
+    assert.equal(normalizeThinkingLevel("high"), "high");
+    assert.equal(normalizeThinkingLevel("高"), "high");
+    assert.equal(normalizeThinkingLevel("中"), "medium");
+    assert.equal(normalizeThinkingLevel("低"), "low");
+    assert.equal(normalizeThinkingLevel("default"), "default");
+    assert.throws(
+      () => normalizeThinkingLevel("ultra-invalid"),
+      (err: unknown) => err instanceof McpToolError && err.code === "INVALID_INPUT"
+    );
   });
 
   it("rejects task mode when allowTaskMode kill-switch is false", () => {

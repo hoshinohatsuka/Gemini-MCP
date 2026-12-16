@@ -8,19 +8,19 @@
 
 ## 为什么做这个工具？
 
-1. **Antigravity 在本地整理清楚上下文**：梳理目录结构、需求和相关文件。
-2. **MCP 一键批量发送给 Gemini 网页端（默认锁定对话模式）**：实测 Gemini 网页端的“任务（Agent）”模式会自动调用多代理自行分析、规划并反复校验，面对明确目标时很容易偏离原意。`gemini-web` 将 `plan` / `architecture` / `review` 意图**硬锁定为普通对话模式（`chat`）**，只在真正需要网页端做轻量文件编辑时才允许显式传入 `intent="light_edit"` + `mode="task"`。
-3. **拿回结构化方案在 Antigravity 落地**：取回 Markdown 方案后在本地实现，并可复用同一个 `conversation_url` 将 `git diff` 与修改文件发回 Gemini 做最终审查。
+1. **Antigravity 在本地定位核心文件**：梳理目录结构、需求和核心文件路径。
+2. **核心文件送 Gemini 出计划（默认 `task` 模式 + `Neon` + 思考等级 `高`）**：`plan` / `architecture` / `review` / `light_edit` 默认启用 `mode="task"`、模型 `Neon` 与思考等级 `high`（`高`），仅日常轻问答 `qa` 硬锁定 `mode="chat"`，避免日常闲聊误进自主任务。
+3. **本地落地并上传改动后代码复审**：取回结构化 Markdown 计划后在本地修改代码与运行测试，再复用 `continue_last=true` / `conversation_url` 并开启 `include_changed_files=true` + `include_git_diff=true`，一键将工作区修改后的源码与脱敏 Diff 发回原 Task 线程由 Gemini Review。
 
 ## 架构流程
 
 ```mermaid
 flowchart LR
-    AG["Antigravity (上下文整理 & 本地执行)"] -->|"MCP stdio (6 个工具)"| Server["Gemini-MCP Server"]
-    Server --> Guard["模式护栏 (plan/arch/review 锁定 chat)"]
-    Server --> Bundler["批量文件规划 (敏感过滤 + sha256 去重 + auto/attach/bundle)"]
-    Server --> Envelope["结构化封套 (plan/review 小节 & diff)"]
-    Guard --> Queue["单 Worker 串行队列 + 磁盘持久化"]
+    AG["Antigravity (核心文件整理 & 本地改码测试)"] -->|"MCP stdio (6 个工具)"| Server["Gemini-MCP Server"]
+    Server --> Guard["模式/模型默认路由 (plan/arch/review 默认 task + Neon + 高; qa 锁 chat)"]
+    Server --> Bundler["核心文件 & Git 改动自动采集 (敏感过滤 + sha256 去重 + bundle)"]
+    Server --> Envelope["结构化封套 (核心文件 plan / 改动代码 review + diff)"]
+    Guard --> Queue["单 Worker 串行队列 + status.json 持久化"]
     Bundler --> Queue
     Envelope --> Queue
     Queue -->|"%USERPROFILE%\.gemini-mcp\runs\<job_id>\"| Store[("prompt.md, manifest.json, response.md, meta.json")]
@@ -31,9 +31,9 @@ flowchart LR
 ## 核心特性
 
 - **默认独立持久化 Chrome 配置（非无痕模式，只需登录一次）**：默认连接 `http://127.0.0.1:9222` 并使用独立持久目录 `%LOCALAPPDATA%\Gemini-MCP\chrome-profile`——首次登录 Google 账号后永久保留登录态，**日常重启无需重复授权或开远程调试开关**，也不抢前台焦点、不污染系统剪贴板；也支持通过 `GEMINI_CDP_URL="chrome"` 切换直连日常浏览器。
-- **严密防跑偏模式护栏**：默认 `mode="chat"`；`plan` / `architecture` / `review` 硬锁定禁止 `task`（拦截返回 `MODE_GUARD_BLOCKED`）；切换 `task` 必须提供具体 `task_reason` 且受全局开关 `allowTaskMode` 控制；点击发送前会对页面激活芯片做 fail-closed 核验。
-- **批量文件混合自适应上传（`auto` / `attach` / `bundle`）**：支持 `files` 与 `directories` 递归扫描、自动跳过 `node_modules`/`.git` 等噪声目录、拦截或跳过 `.env*`/`*.key`/`*.pem` 等敏感文件、`sha256` 内容去重、大小超限快速失败（`FILES_TOO_LARGE` 列出最大文件，不静默截断）；图片/PDF 始终原生上传，超 10 个文件或含非原生兼容后缀（如 `.tsx`、`.ps1`、`Dockerfile`）时自动打包成带目录树与 `sha256` 清单的 Markdown 上下文附件。
-- **异步队列与跨重启续取**：单 Worker FIFO 串行执行，支持最长阻塞等待 `wait_seconds`（默认 60 秒，超时返回 `pending`），后台持续运行并用 `gemini_result(job_id)` 取回结果；遇到登录或人机验证立刻暂停并返回 `LOGIN_REQUIRED` / `HUMAN_VERIFICATION_REQUIRED` 交由用户在可见窗口手动处理。
+- **按意图分流与默认模型/思考等级控制**：`plan`、`architecture`、`review`、`light_edit` 默认启用 `mode="task"`（仍可显式传 `mode="chat"` 覆盖），`task_reason` 为可选透传字段；只有 `qa` 严格硬锁定 `mode="chat"`（防误触返回 `MODE_GUARD_BLOCKED`）。默认自动切换模型 **`Neon`** 与思考等级 **`high`（`高`）**——新建 Task 会话时驱动会在切换进 `任务` 模式前先在对话菜单选好 `Neon` + `高`，再切回 `任务` 并二次校验 `Neon`。
+- **核心文件规划 → 改动文件一键 Review 闭环**：除手动传 `files` / `directories` 外，支持 `include_changed_files=true` 与 `include_git_diff=true`（及可选 `git_base`），通过 Git 自动发现工作区内修改/暂存/未追踪的非敏感代码并自动脱敏过滤（跳过 `.env*`/`*.key`、`node_modules`/`dist` 与二进制文件）；图片/PDF 始终原生上传，超 10 个文件或含非原生兼容后缀时自动打包为带目录树与 `sha256` 清单的 Markdown 上下文包。
+- **异步队列、多宿主安装与 Antigravity Sidecar 看板**：单 Worker FIFO 串行执行，默认等待 `60s`（超时返回 `pending` 与 `<=8 KiB` 进度快照），支持 `continue_job_id` / `continue_last` 续写线程、`node dist/src/doctor.js --check` 零额度体检、`node dist/src/install.js --host agy|claude|codex|all` 一键多宿主打包与 Antigravity Sidecar 实时任务看板。
 
 ---
 
@@ -85,29 +85,32 @@ pnpm build
 
 保存后重启或重载 Antigravity（在面板 **Additional Options (...) > MCP Servers** 可查看已加载的工具），建议先调用一次 `gemini_status` 与 `gemini_inspect_ui` 确认连接与页面选择器状态。
 
-### 4. 可选：安装配套协同 Skill
+### 4. 一键安装多宿主插件、Skill 与 Sidecar 看板
 
-将仓库中的 [docs/gemini-web-planner/SKILL.md](docs/gemini-web-planner/SKILL.md) 复制到你的全局技能目录：
+无需手工复制 Skill，直接运行内置安装器即可打包写入 Antigravity / Claude Code / Codex 插件与实时 Sidecar 看板（详参 [docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md)）：
 
 ```powershell
-New-Item -ItemType Directory -Force "$env:USERPROFILE\.gemini\config\skills\gemini-web-planner" | Out-Null
-Copy-Item ".\docs\gemini-web-planner\SKILL.md" "$env:USERPROFILE\.gemini\config\skills\gemini-web-planner\SKILL.md"
+node dist/src/install.js --host agy
+# 或同时安全合并 mcp_config.json（自动保留其他既有 MCP 服务）
+node dist/src/install.js --host agy --update-mcp
 ```
+
+如需单独复制独立 Skill，也可将 [docs/gemini-web-planner/SKILL.md](docs/gemini-web-planner/SKILL.md) 复制到 `%USERPROFILE%\.gemini\config\skills\gemini-web-planner\SKILL.md`。
 
 ---
 
 ## 日常使用示例
 
-在 Antigravity 对话中按三步法直接发指令即可：
+在 Antigravity 对话中按四步闭环直接协同：
 
-1. **本地梳理 + 网页端出方案（锁定 `chat` 模式）**：
-   > “先帮我梳理这个项目的目录和核心模块，然后用 `gemini_send`（`intent="plan"`、`mode="chat"`）把 `src/` 目录传给 Gemini 网页端输出改造方案。”
-2. **本地落地执行**：
-   > “按 Gemini 返回的方案在本地修改代码，并运行单元测试验证。”
-3. **同一线程提交复审（传入 `conversation_url`）**：
-   > “把刚才的 `git diff` 和改动文件通过 `gemini_send`（`intent="review"`、`mode="chat"`）发回刚才的 `conversation_url` 做审查，确认没有阻断问题。”
-4. **仅轻量文件任务才允许切换 `task` 模式**：
-   > “这里只需要网页端协助起草一份轻量文档，用 `gemini_send`（`intent="light_edit"`、`mode="task"`、`task_reason="生成独立说明文档草稿"`）。”
+1. **上传核心文件给 Gemini 出计划（默认 `task` 模式 + `Neon` + 思考等级 `高`）**：
+   > “先把核心文件 `files=["package.json", "src/core.ts"]` 通过 `gemini_send`（`intent="plan"`，自动进 `task` 模式 + `Neon` + `高`）传给 Gemini 网页端输出实施方案。”
+2. **本地按计划改代码并跑测试**：
+   > “根据 Gemini 返回的方案在本地修改源码并运行单元测试确认通过。”
+3. **自动上传改好后的项目文件与 Diff 给 Gemini Review（复用同一 Task 线程）**：
+   > “调用 `gemini_send`（`intent="review"`、`continue_last=true`、`base_dir="H:\\My-Project"`、`include_changed_files=true`、`include_git_diff=true`）把本次改动的文件和 Diff 发回给 Gemini Review。”
+4. **日常轻问答锁定普通对话模式（`qa` → `chat`）**：
+   > “简单问题通过 `gemini_send`（`intent="qa"`）发送，会自动锁定在 `chat` 模式、保留 `Neon` + 思考等级 `高`。”
 
 ---
 
@@ -115,28 +118,29 @@ Copy-Item ".\docs\gemini-web-planner\SKILL.md" "$env:USERPROFILE\.gemini\config\
 
 | 工具 | 作用 | 常用参数 |
 | :--- | :--- | :--- |
-| `gemini_status` | 检查 CDP 连通性、Gemini 登录态、当前模式/模型、队列状态 | 无 |
+| `gemini_status` | 检查 CDP 连通性、Gemini 登录态、当前/默认模式、模型与思考等级、队列与配置来源 | `recent_limit` |
 | `gemini_open` | 连接或自动拉起持久化可见 Chrome 窗口 | `start_if_needed`, `wait_seconds`, `browser` |
-| `gemini_send` | 发送结构化需求与批量文件/目录，默认等待 60s | `prompt`, `intent`, `mode`, `task_reason`, `diff`, `files`, `directories`, `base_dir`, `upload_strategy`, `conversation_url`, `wait_seconds` |
-| `gemini_result` | 查询或继续等待异步任务结果（支持服务端重启后读盘/URL 恢复） | `job_id`, `wait_seconds` |
+| `gemini_send` | 发送结构化需求、核心/改动文件或 `diff`，默认 `task` 模式 + `Neon` + 思考 `高` | `prompt`, `intent`, `mode`, `task_reason`, `model`, `thinking_level`, `files`, `directories`, `include_changed_files`, `include_git_diff`, `git_base`, `base_dir`, `continue_last`, `conversation_url`, `wait_seconds` |
+| `gemini_result` | 查询或继续等待异步任务结果（省略 `job_id` 查最新任务，支持 `observe_only` 进度快照） | `job_id`, `wait_seconds`, `observe_only` |
 | `gemini_cancel` | 取消排队任务，或点击页面停止按钮并保留已生成的局部文本 | `job_id` |
 | `gemini_inspect_ui` | 只读导出当前页面的按钮标签、激活芯片、选择器命中数与截图 | 无 |
 
 ### `gemini_send` 关键参数说明
 
-- `intent`：`"plan" | "architecture" | "review" | "qa" | "light_edit"`（默认 `"plan"`；前 3 项硬锁定为 `chat` 模式）。
-- `mode`：`"chat" | "task"`（默认 `"chat"`）。
-- `files` / `directories` / `base_dir`：批量传路径列表与工作区根目录，MCP 自动读盘处理，避免挤占 Antigravity 上下文。
+- `intent`：`"plan" | "architecture" | "review" | "qa" | "light_edit"`（默认 `"light_edit"`；除 `qa` 外均默认启用 `task` 模式）。
+- `mode`：`"chat" | "task"`（`plan`/`architecture`/`review`/`light_edit` 默认 `"task"`，可传 `"chat"` 覆盖；`qa` 硬锁定 `"chat"`）。
+- `model` / `thinking_level`：默认自动选用 **`"Neon"`** 与 **`"high"`（`"高"`）**；传 `model="default"` / `thinking_level="default"` 可跳过切换，亦支持 `"low"`(`"低"`)、`"medium"`(`"中"`)。
+- `files` / `directories` / `base_dir`：批量传核心文件/目录与工作区根目录，MCP 自动读盘处理。
+- `include_changed_files` / `include_git_diff` / `git_base`：自动通过 Git 发现工作区修改/暂存/未追踪的非敏感代码并提取脱敏 `git diff`，一键上传给 Gemini Review。
 - `upload_strategy`：`"auto" | "attach" | "bundle"`（默认 `"auto"`）。
-- `diff`：配合 `intent="review"` 注入补丁内容。
-- `conversation_url` / `reuse_current`：默认每次新开会话避免历史串味；传入上次返回的 `conversation_url` 即可精准回到原线程继续追问或复审。
+- `conversation_url` / `continue_job_id` / `continue_last` / `reuse_current`：默认每次新开会话；传入 `continue_last=true` 或 `conversation_url` 即可在同一线程继续规划或 Review。
 - `wait_seconds`：同步等待上限（默认 `60`，传 `0` 立即返回 `queued`/`pending`）。
 
 ---
 
 ## 配置与选择器校准
 
-所有限额、上传后缀白名单与中英双语 DOM 选择器集中在 [config/default.json](config/default.json)。当 Gemini 网页版改版或界面语言变化时：
+所有限额、默认模型/思考等级（`defaultModel`、`defaultThinkingLevel`）、上传后缀白名单与中英双语 DOM 选择器集中在 [config/default.json](config/default.json)，按内置 → `%USERPROFILE%\.gemini-mcp\config.json` → `GEMINI_CONFIG_PATH` → 环境变量四层合并：
 
 1. 调用 `gemini_inspect_ui`，查看 `%USERPROFILE%\.gemini-mcp\probe\<timestamp>\ui-dump.json` 与 `screenshot.png`。
 2. 调整 `config/default.json` 中对应的 `selectors` 字段（或通过 `GEMINI_CONFIG_PATH` 指向自定义 JSON 覆盖配置），无需修改源码。
@@ -146,6 +150,8 @@ Copy-Item ".\docs\gemini-web-planner\SKILL.md" "$env:USERPROFILE\.gemini\config\
 - `GEMINI_CDP_URL`：CDP 地址或通道名（默认 `http://127.0.0.1:9222`；可选 `"chrome"` / `"msedge"`）
 - `GEMINI_MCP_HOME`：运行产物、断点文件与日志目录（默认 `%USERPROFILE%\.gemini-mcp`）
 - `GEMINI_CHROME_PROFILE`：持久化 Chrome 配置目录（默认 `%LOCALAPPDATA%\Gemini-MCP\chrome-profile`）
+- `GEMINI_DEFAULT_MODEL`：默认选用的模型标签（默认 `"Neon"`，设为 `"default"` 可跳过自动切换）
+- `GEMINI_DEFAULT_THINKING_LEVEL`：默认思考等级（默认 `"high"` / `"高"`，可选 `"low"` / `"medium"` / `"high"` / `"default"`）
 - `GEMINI_CONFIG_PATH`：可选自定义覆盖配置 JSON 路径
 - `GEMINI_ALLOWED_ROOTS`：可选允许访问的工作区根目录白名单（使用系统路径分隔符分隔）
 - `GEMINI_ALLOW_TASK_MODE`：设为 `"false"` 可全局禁用 `mode="task"`
@@ -159,9 +165,10 @@ Copy-Item ".\docs\gemini-web-planner\SKILL.md" "$env:USERPROFILE\.gemini\config\
 | `CDP_UNREACHABLE` | Chrome 调试端口未就绪或端口被占用；调用 `gemini_open`、运行 `scripts\launch-chrome.cmd`，或按提示释放端口冲突 |
 | `LOGIN_REQUIRED` | 尚未登录 Google 账号；请在可见 Chrome 窗口手动完成登录 |
 | `HUMAN_VERIFICATION_REQUIRED` | 触发人机验证 / CAPTCHA；请直接在可见 Chrome 窗口手动完成，工具不会绕过 |
-| `MODE_GUARD_BLOCKED` / `TASK_MODE_DISABLED` | 规划/架构/审查禁止使用 `task` 模式，或切 `task` 未填写有效 `task_reason` |
-| `MODE_VERIFICATION_FAILED` | 发送前页面模式芯片核验不通过（安全中止不发送）；用 `gemini_inspect_ui` 校准选择器 |
-| `SENSITIVE_FILE_BLOCKED` | `files` 显式包含了 `.env` / `*.key` / `*.pem` 等敏感文件 |
+| `MODE_GUARD_BLOCKED` / `TASK_MODE_DISABLED` | 试图对 `qa` 传 `mode="task"`，或全局禁用了 `task` 模式（`allowTaskMode=false`） |
+| `MODE_VERIFICATION_FAILED` | 发送前页面模式芯片核验不通过（安全中止不发送，如既有线程不可跨模式切换）；用 `gemini_inspect_ui` 校准选择器 |
+| `MODEL_SWITCH_FAILED` | 未能找到指定模型（如 `Neon`）或显式指定的思考等级子菜单 |
+| `SENSITIVE_FILE_BLOCKED` | `files` 显式包含了 `.env` / `*.key` / `*.pem` 等敏感文件（Git 自动发现与目录扫描会自动跳过） |
 | `FILES_TOO_LARGE` | 超出单文件或总字节上限；请精简文件列表或显式传 `truncate_large_files=true` |
 | `COMPOSER_BUSY` | 输入框内已有未发送草稿；清空后重试或传 `force=true` |
 | `RATE_LIMITED_LOCAL` / `RATE_LIMITED_REMOTE` | 触发本地节流保护或 Gemini 网页端频控提示 |
@@ -171,9 +178,8 @@ Copy-Item ".\docs\gemini-web-planner\SKILL.md" "$env:USERPROFILE\.gemini\config\
 ## 开发与测试
 
 ```powershell
-pnpm typecheck
-pnpm build
-pnpm test
+pnpm check
+node dist/src/doctor.js --check --json
 ```
 
 ## 安全与免责声明

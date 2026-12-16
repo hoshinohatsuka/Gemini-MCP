@@ -23,6 +23,8 @@ export interface PollStreamParams {
   beforeResponsesCount: number;
   modeVerified: Mode;
   modelLabel?: string;
+  thinkingLevelVerified?: string;
+  initialWarnings?: string[];
   config: AppConfig;
   logger: Logger;
 }
@@ -34,14 +36,28 @@ export async function finishStreamVerdict(params: {
   lastReportedUrl: string;
   modeVerified: Mode;
   modelLabel?: string;
+  thinkingLevelVerified?: string;
+  initialWarnings?: string[];
   config: AppConfig;
   verdict: StreamVerdict;
 }): Promise<ExecuteSendOutcome> {
-  const { page, req, hooks, lastReportedUrl, modeVerified, modelLabel, config, verdict } = params;
+  const {
+    page,
+    req,
+    hooks,
+    lastReportedUrl,
+    modeVerified,
+    modelLabel,
+    thinkingLevelVerified,
+    initialWarnings,
+    config,
+    verdict,
+  } = params;
   const finalUrl = page.url();
   if (finalUrl && finalUrl !== lastReportedUrl) {
     hooks.onConversationUrl(finalUrl);
   }
+  const mergedWarnings = [...(initialWarnings ?? []), ...verdict.warnings];
   if (verdict.kind === "error") {
     const artifacts = verdict.artifactLabel
       ? await captureFailureArtifacts(page, config.selectors, req.artifactDir, verdict.artifactLabel)
@@ -49,7 +65,7 @@ export async function finishStreamVerdict(params: {
     throw new McpToolError(verdict.code, verdict.message, {
       ...(verdict.hint ? { hint: verdict.hint } : {}),
       ...(artifacts?.length ? { artifacts } : {}),
-      ...(verdict.warnings.length ? { details: { recovered_warnings: verdict.warnings } } : {}),
+      ...(mergedWarnings.length ? { details: { recovered_warnings: mergedWarnings } } : {}),
     });
   }
   return {
@@ -58,7 +74,8 @@ export async function finishStreamVerdict(params: {
     conversationUrl: finalUrl,
     modeVerified,
     modelLabel,
-    warnings: verdict.warnings,
+    ...(thinkingLevelVerified ? { thinkingLevelVerified } : {}),
+    warnings: mergedWarnings,
   };
 }
 
@@ -162,6 +179,8 @@ async function finalizeTimedOutStream(params: {
   lastReportedUrl: string;
   modeVerified: Mode;
   modelLabel?: string;
+  thinkingLevelVerified?: string;
+  initialWarnings?: string[];
   config: AppConfig;
   beforeResponsesCount: number;
   streamOutcome: StreamOutcome;
@@ -174,6 +193,8 @@ async function finalizeTimedOutStream(params: {
     lastReportedUrl,
     modeVerified,
     modelLabel,
+    thinkingLevelVerified,
+    initialWarnings,
     config,
     beforeResponsesCount,
     streamOutcome,
@@ -199,6 +220,8 @@ async function finalizeTimedOutStream(params: {
     lastReportedUrl,
     modeVerified,
     modelLabel,
+    thinkingLevelVerified,
+    initialWarnings,
     config,
     verdict: streamOutcome.finalize("hard_timeout", {
       markdown: finalMd,
@@ -208,9 +231,81 @@ async function finalizeTimedOutStream(params: {
   });
 }
 
-export async function pollStreamToVerdict(params: PollStreamParams): Promise<ExecuteSendOutcome> {
-  const { browser, page, req, hooks, beforeResponsesCount, modeVerified, modelLabel, config, logger } =
+async function handlePollTick(params: {
+  page: Page;
+  req: ExecuteSendRequest;
+  hooks: ExecuteSendHooks;
+  beforeResponsesCount: number;
+  streamOutcome: StreamOutcome;
+  config: AppConfig;
+  logger: Logger;
+  state: { lastPollLogMs: number; lastTextProgressMs: number };
+  currentUrl: string;
+}): Promise<StreamVerdict | null> {
+  const { page, req, hooks, beforeResponsesCount, streamOutcome, config, logger, state, currentUrl } =
     params;
+  const tick = await sampleStreamTick(
+    page,
+    req,
+    beforeResponsesCount,
+    streamOutcome,
+    hooks,
+    config,
+    logger
+  );
+  if (!tick.ok) return null;
+
+  if (Date.now() - state.lastPollLogMs >= 10000) {
+    state.lastPollLogMs = Date.now();
+    const respCounts = await countResponses(page, config.selectors);
+    logger.info("executeSend: poll_tick", {
+      job_id: req.jobId,
+      url: currentUrl,
+      responseCount: respCounts.count,
+      mdLen: tick.markdown.length,
+      isStreaming: tick.isStreaming,
+      matchedStopSelector: tick.stopSelector,
+      matchedStreamingSelector: tick.streamingSelector,
+    });
+  }
+
+  const sampleResult = streamOutcome.observeSample({
+    markdown: tick.markdown,
+    isStreaming: tick.isStreaming,
+    nowMs: Date.now(),
+  });
+  if (tick.markdown && (sampleResult.changed || Date.now() - state.lastTextProgressMs >= 2000)) {
+    state.lastTextProgressMs = Date.now();
+    hooks.onProgress?.({
+      kind: "text",
+      markdown: tick.markdown,
+      incomplete: tick.isStreaming || !sampleResult.completed,
+    });
+  }
+  if (!sampleResult.completed) return null;
+
+  hooks.onProgress?.({
+    kind: "phase",
+    phase: "extracting",
+    detail: `markdown_chars=${tick.markdown.length}`,
+  });
+  return streamOutcome.finalize("completed");
+}
+
+export async function pollStreamToVerdict(params: PollStreamParams): Promise<ExecuteSendOutcome> {
+  const {
+    browser,
+    page,
+    req,
+    hooks,
+    beforeResponsesCount,
+    modeVerified,
+    modelLabel,
+    thinkingLevelVerified,
+    initialWarnings,
+    config,
+    logger,
+  } = params;
   let lastReportedUrl = page.url();
   hooks.onConversationUrl(lastReportedUrl);
   hooks.onProgress?.({ kind: "phase", phase: "streaming", detail: "Waiting for response stream" });
@@ -220,8 +315,7 @@ export async function pollStreamToVerdict(params: PollStreamParams): Promise<Exe
     stableRequiredMs: config.limits.stableSeconds * 1000,
     responseTimeoutSeconds: config.limits.responseTimeoutSeconds,
   });
-  let lastPollLogMs = 0;
-  let lastTextProgressMs = 0;
+  const tickState = { lastPollLogMs: 0, lastTextProgressMs: 0 };
 
   while (Date.now() < responseDeadline) {
     assertConnected(browser, page);
@@ -231,15 +325,27 @@ export async function pollStreamToVerdict(params: PollStreamParams): Promise<Exe
       hooks.onConversationUrl(currentUrl);
     }
 
-    const interrupt = await handlePollInterrupts({
-      page,
-      req,
-      hooks,
-      beforeResponsesCount,
-      streamOutcome,
-      config,
-    });
-    if (interrupt) {
+    const verdict =
+      (await handlePollInterrupts({
+        page,
+        req,
+        hooks,
+        beforeResponsesCount,
+        streamOutcome,
+        config,
+      })) ??
+      (await handlePollTick({
+        page,
+        req,
+        hooks,
+        beforeResponsesCount,
+        streamOutcome,
+        config,
+        logger,
+        state: tickState,
+        currentUrl,
+      }));
+    if (verdict) {
       return finishStreamVerdict({
         page,
         req,
@@ -247,64 +353,11 @@ export async function pollStreamToVerdict(params: PollStreamParams): Promise<Exe
         lastReportedUrl,
         modeVerified,
         modelLabel,
+        thinkingLevelVerified,
+        initialWarnings,
         config,
-        verdict: interrupt,
+        verdict,
       });
-    }
-
-    const tick = await sampleStreamTick(
-      page,
-      req,
-      beforeResponsesCount,
-      streamOutcome,
-      hooks,
-      config,
-      logger
-    );
-    if (tick.ok) {
-      if (Date.now() - lastPollLogMs >= 10000) {
-        lastPollLogMs = Date.now();
-        const respCounts = await countResponses(page, config.selectors);
-        logger.info("executeSend: poll_tick", {
-          job_id: req.jobId,
-          url: currentUrl,
-          responseCount: respCounts.count,
-          mdLen: tick.markdown.length,
-          isStreaming: tick.isStreaming,
-          matchedStopSelector: tick.stopSelector,
-          matchedStreamingSelector: tick.streamingSelector,
-        });
-      }
-      const sampleResult = streamOutcome.observeSample({
-        markdown: tick.markdown,
-        isStreaming: tick.isStreaming,
-        nowMs: Date.now(),
-      });
-      if (tick.markdown && (sampleResult.changed || Date.now() - lastTextProgressMs >= 2000)) {
-        lastTextProgressMs = Date.now();
-        hooks.onProgress?.({
-          kind: "text",
-          markdown: tick.markdown,
-          incomplete: tick.isStreaming || !sampleResult.completed,
-        });
-      }
-      if (sampleResult.completed) {
-        hooks.onProgress?.({
-          kind: "phase",
-          phase: "extracting",
-          detail: `markdown_chars=${tick.markdown.length}`,
-        });
-        return finishStreamVerdict({
-          page,
-          req,
-          hooks,
-          lastReportedUrl,
-          modeVerified,
-          modelLabel,
-          config,
-          verdict: streamOutcome.finalize("completed"),
-        });
-      }
     }
 
     await sleep(1000);
@@ -318,6 +371,8 @@ export async function pollStreamToVerdict(params: PollStreamParams): Promise<Exe
     lastReportedUrl,
     modeVerified,
     modelLabel,
+    thinkingLevelVerified,
+    initialWarnings,
     config,
     beforeResponsesCount,
     streamOutcome,

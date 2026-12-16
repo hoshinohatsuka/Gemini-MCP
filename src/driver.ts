@@ -1,4 +1,4 @@
-import { InspectReport, JobError, JobPhase, Mode, StatusReport } from "./types.js";
+import { InspectReport, JobError, JobPhase, Mode, StatusReport, ThinkingLevel } from "./types.js";
 
 export type DriverProgressEvent =
   | { kind: "phase"; phase: JobPhase; detail?: string }
@@ -15,6 +15,9 @@ export interface ExecuteSendRequest {
   reuseCurrent: boolean;
   force: boolean;
   model?: string;
+  modelExplicit?: boolean;
+  thinkingLevel?: ThinkingLevel;
+  thinkingLevelExplicit?: boolean;
   includeThinking: boolean;
 }
 
@@ -30,6 +33,7 @@ export interface ExecuteSendOutcome {
   conversationUrl?: string;
   modeVerified: Mode;
   modelLabel?: string;
+  thinkingLevelVerified?: string;
   warnings: string[];
 }
 
