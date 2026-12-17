@@ -8,13 +8,13 @@ import { JobManager } from "./jobs.js";
 import { registerTools } from "./tools.js";
 
 const SERVER_INSTRUCTIONS = [
-  "Workflow for delegating core-file planning, architecture reviews, and post-edit code reviews to Gemini Web:",
-  "1. Check readiness with gemini_status first; if Chrome CDP is unreachable, call gemini_open(start_if_needed=true).",
-  "2. Mode & model defaults: intent='plan', 'architecture', 'review', and 'light_edit' ALL default to mode='task' (pass mode='chat' to override), model='Neon', and thinking_level='high' (高). Only intent='qa' is strictly locked to mode='chat'—never pass mode='task' for qa. task_reason is optional and passed through when supplied.",
-  "3. Core-file planning -> local edits -> changed-file review loop: send core files via files/directories + base_dir with intent='plan' (default task mode), implement changes locally, then call gemini_send(intent='review', continue_last=true, include_changed_files=true, include_git_diff=true, base_dir=...) to upload edited code and diff on the same Task thread.",
-  "4. If gemini_send returns status 'pending' or 'queued', do NOT re-submit gemini_send; wait with gemini_result(job_id, wait_seconds=30) or pass observe_only=true for a bounded <=8 KiB progress snapshot.",
-  "5. Reuse conversation_url, continue_job_id, continue_last=true, or reuse_current=true for follow-up turns in the same thread; gemini_result() also defaults to the latest job when job_id is omitted.",
-  "6. Never attempt to bypass LOGIN_REQUIRED or HUMAN_VERIFICATION_REQUIRED; when needs_user_action or recovery.requires_user_action is true, ask the user to sign in or finish verification in the visible Chrome window.",
+  "Dual-track workflow for delegating core-file planning, architecture reviews, post-edit code reviews, and Nano Banana image generation to Gemini Web:",
+  "1. Antigravity Built-in Browser Track (preferred inside Antigravity App): call gemini_prepare_context(..., stage_uploads_dir='<Artifact Directory>/browser_sandbox/uploads') to safely filter secrets, collect Git changes/diffs, bundle files, and stage single-segment uploads; then invoke a dedicated browser subagent (Role='Gemini Web Assistant', Model='flash') to open an isolated https://gemini.google.com/app tab alongside any project browser tabs and interact via simulated clicks + DOM inspection (.fill() the composer, never bypass sign-in/download prompts).",
+  "2. Chrome CDP Track (gemini_status / gemini_open / gemini_send / gemini_result): check readiness with gemini_status (call gemini_open if CDP is unreachable), then call gemini_send.",
+  "3. Mode & Model Rules: intent='plan', 'architecture', 'review', and 'light_edit' default to mode='task', model='Neon', thinking_level='high' (高); qa and image (Nano Banana 制作图片 + full-size image download) are strictly locked to mode='chat'.",
+  "4. Core-file plan -> local edits -> changed-file review loop: pass core files via files/directories + base_dir with intent='plan', implement locally, then review with intent='review', continue_last=true, include_changed_files=true, include_git_diff=true.",
+  "5. Nano Banana Image Generation: pass intent='image' (plus optional files for reference images and image_output_dir for CDP saving) in chat mode via '+' -> '制作图片'; download full-size images via '更多选项' -> '下载'.",
+  "6. On status 'pending'/'queued', poll gemini_result(job_id) instead of re-submitting; on LOGIN_REQUIRED or HUMAN_VERIFICATION_REQUIRED, pause and ask the user to complete it in the visible browser.",
 ].join(" ");
 
 async function main(): Promise<void> {

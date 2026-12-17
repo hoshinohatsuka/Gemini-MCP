@@ -49,6 +49,7 @@ interface ActiveTask {
   modelExplicit: boolean;
   thinkingLevel?: ThinkingLevel;
   thinkingLevelExplicit: boolean;
+  imageOutputDir?: string;
   canceled: boolean;
   settled: boolean;
   responseMarkdown?: string;
@@ -62,12 +63,7 @@ interface ActiveTask {
 }
 
 function needsProgress(publicStatus: JobStatus, options?: { observeOnly?: boolean }): boolean {
-  return (
-    Boolean(options?.observeOnly) ||
-    publicStatus === "queued" ||
-    publicStatus === "pending" ||
-    publicStatus === "incomplete"
-  );
+  return Boolean(options?.observeOnly) || publicStatus === "queued" || publicStatus === "pending" || publicStatus === "incomplete";
 }
 
 export class JobManager {
@@ -127,37 +123,21 @@ export class JobManager {
   private async persistTerminalCommit(task: ActiveTask): Promise<void> {
     await task.persistChain;
     const artifactDir = task.meta.artifact_dir;
-    if (task.responseMarkdown) {
-      task.progress.updateLatestText(task.responseMarkdown, task.meta.status !== "done");
-    }
-    if (task.meta.error?.message) {
-      task.progress.warn(task.meta.error.message);
-    }
+    if (task.responseMarkdown) task.progress.updateLatestText(task.responseMarkdown, task.meta.status !== "done");
+    if (task.meta.error?.message) task.progress.warn(task.meta.error.message);
     task.progress.setPhase(resolveTerminalPhase(task.meta), task.meta.error?.code);
     await persistProgressSnapshot(artifactDir, task.progress.snapshot());
-    if (task.responseMarkdown) {
-      await persistResponseMarkdown(artifactDir, task.responseMarkdown);
-    }
+    if (task.responseMarkdown) await persistResponseMarkdown(artifactDir, task.responseMarkdown);
     const sentinel = buildStatusSentinel(task.meta);
-    if (sentinel) {
-      await persistStatusSentinel(artifactDir, sentinel);
-    }
+    if (sentinel) await persistStatusSentinel(artifactDir, sentinel);
     await persistMetaSnapshot(task.meta);
 
     const maxRetained = this.config.limits.maxRetainedRuns ?? 50;
-    const evicted = await pruneOldRuns(
-      this.runsDir,
-      maxRetained,
-      this.collectActiveJobIds()
-    ).catch((err) => {
-      this.logger.warn("Failed to prune old runs", {
-        error: err instanceof Error ? err.message : String(err),
-      });
+    const evicted = await pruneOldRuns(this.runsDir, maxRetained, this.collectActiveJobIds()).catch((err) => {
+      this.logger.warn("Failed to prune old runs", { error: err instanceof Error ? err.message : String(err) });
       return [] as string[];
     });
-    for (const id of evicted) {
-      this.liveTasks.delete(id);
-    }
+    for (const id of evicted) this.liveTasks.delete(id);
   }
 
   private toJobResult(task: ActiveTask, options?: { observeOnly?: boolean }): JobResult {
@@ -341,6 +321,7 @@ export class JobManager {
       modelExplicit,
       thinkingLevel: effectiveThinkingLevel,
       thinkingLevelExplicit,
+      imageOutputDir: input.image_output_dir?.trim() || undefined,
       canceled: false,
       settled: false,
       enqueuedAtMs,
@@ -455,6 +436,7 @@ export class JobManager {
         {
           jobId: task.meta.job_id,
           artifactDir: task.meta.artifact_dir,
+          intent: task.meta.intent,
           finalPrompt: task.finalPrompt,
           mode: task.meta.mode_requested,
           attachedPaths: task.attachedPaths,
@@ -465,6 +447,7 @@ export class JobManager {
           modelExplicit: task.modelExplicit,
           thinkingLevel: task.thinkingLevel,
           thinkingLevelExplicit: task.thinkingLevelExplicit,
+          imageOutputDir: task.imageOutputDir,
           includeThinking: task.meta.include_thinking,
         },
         this.buildDriverHooks(task)
@@ -472,11 +455,10 @@ export class JobManager {
 
       task.meta.status = outcome.status;
       task.meta.mode_verified = outcome.modeVerified;
-      if (outcome.modelLabel) task.meta.model_label = outcome.modelLabel;
-      if (outcome.thinkingLevelVerified) {
-        task.meta.thinking_level_verified = outcome.thinkingLevelVerified;
-      }
-      if (outcome.conversationUrl) task.meta.conversation_url = outcome.conversationUrl;
+      task.meta.model_label = outcome.modelLabel ?? task.meta.model_label;
+      task.meta.thinking_level_verified = outcome.thinkingLevelVerified ?? task.meta.thinking_level_verified;
+      if (outcome.savedImages?.length) task.meta.saved_images = outcome.savedImages;
+      task.meta.conversation_url = outcome.conversationUrl ?? task.meta.conversation_url;
       if (outcome.warnings.length > 0) task.meta.warnings.push(...outcome.warnings);
       task.meta.timing.run_ms = Date.now() - task.startedAtMs;
       task.meta.finished_at = new Date().toISOString();
@@ -488,14 +470,11 @@ export class JobManager {
       task.meta.timing.run_ms = Date.now() - task.startedAtMs;
       task.meta.finished_at = new Date().toISOString();
       task.meta.error = jobErr;
-      this.logger.error(
-        task.meta.status === "attention" ? "Job requires manual user attention" : "Job failed",
-        {
-          job_id: task.meta.job_id,
-          code: jobErr.code,
-          message: jobErr.message,
-        }
-      );
+      this.logger.error(task.meta.status === "attention" ? "Job requires manual user attention" : "Job failed", {
+        job_id: task.meta.job_id,
+        code: jobErr.code,
+        message: jobErr.message,
+      });
       await this.persistTerminalCommit(task);
     } finally {
       task.settled = true;

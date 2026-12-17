@@ -6,6 +6,7 @@ import { listRecentJobs } from "./job-store.js";
 import { JobManager } from "./jobs.js";
 import { ensureChromeRunning, openDailyBrowserWindow } from "./launcher.js";
 import { buildRecoveryHint } from "./observation.js";
+import { prepareContextForBrowser } from "./prepare-context.js";
 import { AppConfig, Logger, toJobError } from "./types.js";
 
 export interface ToolDeps {
@@ -156,26 +157,26 @@ function registerOpenTool(server: McpServer, deps: ToolDeps): void {
   );
 }
 
-const SEND_TOOL_INPUT_SCHEMA = {
-  prompt: z.string().min(1).describe("Structured prompt / requirements / review question."),
+const SHARED_CONTEXT_INPUT_SCHEMA = {
+  prompt: z.string().min(1).describe("Structured prompt / requirements / review question / image prompt."),
   intent: z
-    .enum(["plan", "architecture", "review", "qa", "light_edit"])
+    .enum(["plan", "architecture", "review", "qa", "light_edit", "image"])
     .optional()
     .default("light_edit")
     .describe(
-      "Task intent. plan, architecture, review, and light_edit default to mode='task' (pass mode='chat' to override); qa is hard-locked to mode='chat'."
+      "Task intent. plan, architecture, review, and light_edit default to mode='task'; qa and image (Nano Banana 制作图片) are hard-locked to mode='chat'."
     ),
   mode: z
     .enum(["chat", "task"])
     .optional()
     .describe(
-      "Gemini Web mode. Defaults to 'task' for plan/architecture/review/light_edit and 'chat' for qa. qa always requires 'chat'."
+      "Gemini Web mode. Defaults to 'task' for plan/architecture/review/light_edit and 'chat' for qa/image. qa and image always require 'chat'."
     ),
   task_reason: z
     .string()
     .optional()
     .describe(
-      "Optional note explaining why task mode is used; passed through to the prompt envelope and recorded in job metadata when supplied."
+      "Optional note explaining why task mode is used; passed through to the prompt envelope and recorded in metadata when supplied."
     ),
   diff: z
     .string()
@@ -237,6 +238,22 @@ const SEND_TOOL_INPUT_SCHEMA = {
     .optional()
     .default("zh")
     .describe("Language for structured envelope sections."),
+  model: z
+    .string()
+    .optional()
+    .describe(
+      "Optional Gemini Web model label; defaults to configured defaultModel (Neon) for non-image intents. Pass 'default' to keep the current UI model."
+    ),
+  thinking_level: z
+    .enum(["default", "low", "medium", "high", "低", "中", "高"])
+    .optional()
+    .describe(
+      "Optional Gemini Web thinking level; defaults to configured defaultThinkingLevel ('high' / 高) for non-image intents."
+    ),
+};
+
+const SEND_TOOL_INPUT_SCHEMA = {
+  ...SHARED_CONTEXT_INPUT_SCHEMA,
   conversation_url: z
     .string()
     .optional()
@@ -264,18 +281,10 @@ const SEND_TOOL_INPUT_SCHEMA = {
     .optional()
     .default(false)
     .describe("Allow clearing existing unsent composer draft text."),
-  model: z
+  image_output_dir: z
     .string()
     .optional()
-    .describe(
-      "Optional Gemini Web model label; defaults to configured defaultModel (Neon). Pass 'default' to keep the current UI model."
-    ),
-  thinking_level: z
-    .enum(["default", "low", "medium", "high", "低", "中", "高"])
-    .optional()
-    .describe(
-      "Optional Gemini Web thinking level; defaults to configured defaultThinkingLevel ('high' / 高). Applied before switching into Task mode on new threads."
-    ),
+    .describe("Optional output directory for saving downloaded Nano Banana images when intent='image' (defaults to <artifact_dir>/images)."),
   include_thinking: z
     .boolean()
     .optional()
@@ -291,12 +300,22 @@ const SEND_TOOL_INPUT_SCHEMA = {
     ),
 };
 
+const PREPARE_TOOL_INPUT_SCHEMA = {
+  ...SHARED_CONTEXT_INPUT_SCHEMA,
+  stage_uploads_dir: z
+    .string()
+    .optional()
+    .describe(
+      "Optional directory to copy upload-ready single-segment attachments into (e.g., Antigravity <Artifact Directory>/browser_sandbox/uploads) so the built-in browser subagent can upload them directly."
+    ),
+};
+
 function registerSendTool(server: McpServer, deps: ToolDeps): void {
   server.registerTool(
     "gemini_send",
     {
       description:
-        "Send structured requirements and core/modified project files or git diffs from Antigravity to Gemini Web. plan, architecture, review, and light_edit default to mode='task', model='Neon', thinking_level='high' (高); qa is hard-locked to mode='chat'. Use include_changed_files=true / include_git_diff=true to upload edited project files for review. Returns JobResult; if status is 'pending' or 'queued', poll with gemini_result(job_id).",
+        "Send structured requirements, core/modified workspace files, git diffs, or Nano Banana web image prompts over Chrome CDP. plan/architecture/review/light_edit default to mode='task', model='Neon', thinking_level='high' (高); qa and image (Nano Banana 制作图片 + full-size image download) are hard-locked to mode='chat'. Returns JobResult; poll gemini_result(job_id) on 'pending'/'queued'.",
       inputSchema: SEND_TOOL_INPUT_SCHEMA,
     },
     async (args) => {
@@ -390,9 +409,29 @@ function registerInspectTool(server: McpServer, deps: ToolDeps): void {
   );
 }
 
+function registerPrepareContextTool(server: McpServer, deps: ToolDeps): void {
+  server.registerTool(
+    "gemini_prepare_context",
+    {
+      description:
+        "Prepare filtered, deduplicated workspace files, Git changed files/diffs, and structured prompt envelopes locally without requiring Chrome CDP, optionally staging single-segment upload files into stage_uploads_dir (e.g., Antigravity <Artifact Directory>/browser_sandbox/uploads) for native Antigravity built-in browser workflows (planning, code review, and Nano Banana web image generation).",
+      inputSchema: PREPARE_TOOL_INPUT_SCHEMA,
+    },
+    async (args) => {
+      try {
+        const result = await prepareContextForBrowser(args, deps.config);
+        return jsonResult(result);
+      } catch (err) {
+        return errorResult(err);
+      }
+    }
+  );
+}
+
 export function registerTools(server: McpServer, deps: ToolDeps): void {
   registerStatusTool(server, deps);
   registerOpenTool(server, deps);
+  registerPrepareContextTool(server, deps);
   registerSendTool(server, deps);
   registerResultTool(server, deps);
   registerCancelTool(server, deps);

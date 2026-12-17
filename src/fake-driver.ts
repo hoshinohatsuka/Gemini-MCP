@@ -4,6 +4,11 @@ import { BrowserDriver, ExecuteSendHooks, ExecuteSendOutcome, ExecuteSendRequest
 import { verifyObservedMode } from "./mode-guard.js";
 import { AppConfig, InspectReport, McpToolError, StatusReport } from "./types.js";
 
+const FAKE_ONE_BY_ONE_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWAAAAABJRU5ErkJggg==",
+  "base64"
+);
+
 export interface FakeScenarioConfig {
   behavior?: "fast" | "slow" | "fail_mode" | "error" | "login_required";
   delayMs?: number;
@@ -95,17 +100,25 @@ export class FakeDriver implements BrowserDriver {
     status: "done" | "canceled",
     url: string,
     markdown: string,
-    warnings: string[]
+    warnings: string[],
+    savedImages?: ExecuteSendOutcome["savedImages"]
   ): ExecuteSendOutcome {
     const thinkingLevelVerified =
-      req.thinkingLevel && req.thinkingLevel !== "default" ? req.thinkingLevel : undefined;
+      req.intent !== "image" && req.thinkingLevel && req.thinkingLevel !== "default"
+        ? req.thinkingLevel
+        : undefined;
+    const defaultModelLabel =
+      req.intent === "image"
+        ? "Nano Banana"
+        : (req.model ?? this.scenario.modelLabel ?? this.config.defaultModel ?? "Neon");
     return {
       status,
       responseMarkdown: markdown,
       conversationUrl: url,
       modeVerified: req.mode,
-      modelLabel: req.model ?? this.scenario.modelLabel ?? this.config.defaultModel ?? "Neon",
+      modelLabel: defaultModelLabel,
       ...(thinkingLevelVerified ? { thinkingLevelVerified } : {}),
+      ...(savedImages?.length ? { savedImages } : {}),
       warnings,
     };
   }
@@ -138,6 +151,29 @@ export class FakeDriver implements BrowserDriver {
     return null;
   }
 
+  private resolveFakeReply(req: ExecuteSendRequest): {
+    md: string;
+    savedImages?: ExecuteSendOutcome["savedImages"];
+  } {
+    if (this.scenario.replyMarkdown) {
+      return { md: this.scenario.replyMarkdown };
+    }
+    if (req.intent !== "image") {
+      return {
+        md: `## 结论\n\nFake reply for job \`${req.jobId}\` (mode=${req.mode}, attachments=${req.attachedPaths.length}).`,
+      };
+    }
+    const outDir = path.resolve(req.imageOutputDir ?? path.join(req.artifactDir, "images"));
+    fs.mkdirSync(outDir, { recursive: true });
+    const filename = `fake-nano-banana-${req.jobId}.png`;
+    const destPath = path.join(outDir, filename);
+    fs.writeFileSync(destPath, FAKE_ONE_BY_ONE_PNG);
+    return {
+      md: `Generated Nano Banana image saved to:\n- \`${destPath}\` (${FAKE_ONE_BY_ONE_PNG.length} bytes)`,
+      savedImages: [{ path: destPath, filename, bytes: FAKE_ONE_BY_ONE_PNG.length, source: "download" }],
+    };
+  }
+
   async executeSend(req: ExecuteSendRequest, hooks: ExecuteSendHooks): Promise<ExecuteSendOutcome> {
     hooks.onProgress?.({ kind: "phase", phase: "connecting", detail: "Fake Chrome CDP" });
     const behavior = this.scenario.behavior ?? "fast";
@@ -164,14 +200,12 @@ export class FakeDriver implements BrowserDriver {
     const canceledOutcome = await this.waitDuringFakeGeneration(req, hooks, url, totalDelay);
     if (canceledOutcome) return canceledOutcome;
 
-    const md =
-      this.scenario.replyMarkdown ??
-      `## 结论\n\nFake reply for job \`${req.jobId}\` (mode=${req.mode}, attachments=${req.attachedPaths.length}).`;
+    const { md, savedImages } = this.resolveFakeReply(req);
     this.conversations.set(url, md);
     hooks.onProgress?.({ kind: "text", markdown: md, incomplete: false });
     hooks.onProgress?.({ kind: "phase", phase: "extracting", detail: `markdown_chars=${md.length}` });
 
-    return this.buildFakeOutcome(req, "done", url, md, []);
+    return this.buildFakeOutcome(req, "done", url, md, [], savedImages);
   }
 
   async readConversation(conversationUrl: string): Promise<ReadConversationResult> {

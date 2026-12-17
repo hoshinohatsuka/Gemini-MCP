@@ -376,6 +376,7 @@ function resolveModelAndThinking(input: SendInput, config: AppConfig): {
   effectiveThinkingLevel?: ThinkingLevel;
   thinkingLevelExplicit: boolean;
 } {
+  const isImageIntent = input.intent === "image";
   let effectiveModel: string | undefined;
   let modelExplicit = false;
   if (input.model !== undefined) {
@@ -384,7 +385,7 @@ function resolveModelAndThinking(input: SendInput, config: AppConfig): {
       effectiveModel = trimmed;
       modelExplicit = true;
     }
-  } else if (config.defaultModel) {
+  } else if (!isImageIntent && config.defaultModel) {
     effectiveModel = config.defaultModel;
   }
 
@@ -398,7 +399,7 @@ function resolveModelAndThinking(input: SendInput, config: AppConfig): {
     } else if (normalized === "default") {
       effectiveThinkingLevel = "default";
     }
-  } else {
+  } else if (!isImageIntent) {
     effectiveThinkingLevel = config.defaultThinkingLevel ?? "high";
   }
 

@@ -136,6 +136,7 @@ describe("stdio MCP integration", () => {
           "gemini_cancel",
           "gemini_inspect_ui",
           "gemini_open",
+          "gemini_prepare_context",
           "gemini_result",
           "gemini_send",
           "gemini_status",
@@ -274,6 +275,37 @@ describe("stdio MCP integration", () => {
         (JSON.parse(blockedQaText) as { error?: { code?: string } }).error?.code,
         "MODE_GUARD_BLOCKED"
       );
+
+      const prepHome = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-mcp-stdio-prep-"));
+      try {
+        fs.writeFileSync(path.join(prepHome, "core.ts"), "export const core = 1;\n", "utf8");
+        const stageDir = path.join(prepHome, "staged");
+        const prepRes = await client.request(11, "tools/call", {
+          name: "gemini_prepare_context",
+          arguments: {
+            prompt: "Plan core module upgrade",
+            intent: "plan",
+            base_dir: prepHome,
+            files: ["core.ts"],
+            stage_uploads_dir: stageDir,
+          },
+        });
+        assert.notEqual(prepRes.result?.isError, true);
+        const prepText = ((prepRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
+        const prepJson = JSON.parse(prepText) as {
+          ok: boolean;
+          mode_recommended: string;
+          model_recommended?: string;
+          staged_uploads: Array<{ filename: string; staged_path: string }>;
+        };
+        assert.equal(prepJson.ok, true);
+        assert.equal(prepJson.mode_recommended, "task");
+        assert.equal(prepJson.model_recommended, "Neon");
+        assert.equal(prepJson.staged_uploads[0].filename, "core.ts");
+        assert.equal(fs.existsSync(prepJson.staged_uploads[0].staged_path), true);
+      } finally {
+        fs.rmSync(prepHome, { recursive: true, force: true });
+      }
     } finally {
       await client.close();
     }

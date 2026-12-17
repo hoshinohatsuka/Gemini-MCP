@@ -8,6 +8,7 @@ import {
   insertPromptAndConfirmSend,
   prepareConversationPage,
 } from "./cdp-actions.js";
+import { executeImageGeneration } from "./cdp-image.js";
 import { ensureModeModelAndThinking } from "./cdp-model.js";
 import {
   anyVisible,
@@ -342,6 +343,95 @@ export class CdpDriver implements BrowserDriver {
     });
   }
 
+  private async executeStandardTurn(
+    browser: Browser,
+    page: Page,
+    composer: Awaited<ReturnType<typeof assertReadyAndLoggedIn>>,
+    req: ExecuteSendRequest,
+    hooks: ExecuteSendHooks
+  ): Promise<ExecuteSendOutcome> {
+    const statusParts = [`mode=${req.mode}`];
+    if (req.model) statusParts.push(`model=${req.model}`);
+    if (req.thinkingLevel && req.thinkingLevel !== "default") {
+      statusParts.push(`thinking=${req.thinkingLevel}`);
+    }
+    hooks.onProgress?.({
+      kind: "phase",
+      phase: "verifying_mode",
+      detail: statusParts.join(", "),
+    });
+    const selection = await ensureModeModelAndThinking({
+      page,
+      requestedMode: req.mode,
+      model: req.model,
+      modelExplicit: Boolean(req.modelExplicit),
+      thinkingLevel: req.thinkingLevel,
+      thinkingLevelExplicit: Boolean(req.thinkingLevelExplicit),
+      selectors: this.config.selectors,
+      artifactDir: req.artifactDir,
+      logger: this.logger,
+    });
+    for (const warnMsg of selection.warnings) {
+      hooks.onProgress?.({ kind: "warning", message: warnMsg });
+    }
+    this.logger.info("executeSend: mode_verified", {
+      job_id: req.jobId,
+      modeVerified: selection.modeVerified,
+      modelLabel: selection.modelLabel,
+      thinkingLevelVerified: selection.thinkingLevelVerified,
+    });
+
+    if (req.attachedPaths.length > 0) {
+      hooks.onProgress?.({
+        kind: "phase",
+        phase: "uploading",
+        detail: `${req.attachedPaths.length} file(s)`,
+      });
+      await attachFiles({
+        browser,
+        page,
+        attachedPaths: req.attachedPaths,
+        selectors: this.config.selectors,
+        artifactDir: req.artifactDir,
+        logger: this.logger,
+      });
+      this.logger.info("executeSend: files_attached", {
+        job_id: req.jobId,
+        count: req.attachedPaths.length,
+      });
+    }
+
+    hooks.onProgress?.({
+      kind: "phase",
+      phase: "submitting",
+      detail: `prompt_chars=${req.finalPrompt.length}`,
+    });
+    const beforeResponsesCount = await insertPromptAndConfirmSend({
+      browser,
+      page,
+      composer,
+      finalPrompt: req.finalPrompt,
+      artifactDir: req.artifactDir,
+      jobId: req.jobId,
+      config: this.config,
+      logger: this.logger,
+    });
+
+    return pollStreamToVerdict({
+      browser,
+      page,
+      req,
+      hooks,
+      beforeResponsesCount,
+      modeVerified: selection.modeVerified,
+      modelLabel: selection.modelLabel,
+      thinkingLevelVerified: selection.thinkingLevelVerified,
+      initialWarnings: selection.warnings,
+      config: this.config,
+      logger: this.logger,
+    });
+  }
+
   async executeSend(req: ExecuteSendRequest, hooks: ExecuteSendHooks): Promise<ExecuteSendOutcome> {
     const validatedTargetUrl = req.conversationUrl
       ? validateGeminiUrl(req.conversationUrl)
@@ -376,89 +466,19 @@ export class CdpDriver implements BrowserDriver {
         force: req.force,
       });
 
-      const statusParts = [`mode=${req.mode}`];
-      if (req.model) statusParts.push(`model=${req.model}`);
-      if (req.thinkingLevel && req.thinkingLevel !== "default") {
-        statusParts.push(`thinking=${req.thinkingLevel}`);
-      }
-      hooks.onProgress?.({
-        kind: "phase",
-        phase: "verifying_mode",
-        detail: statusParts.join(", "),
-      });
-      const selection = await ensureModeModelAndThinking({
-        page,
-        requestedMode: req.mode,
-        model: req.model,
-        modelExplicit: Boolean(req.modelExplicit),
-        thinkingLevel: req.thinkingLevel,
-        thinkingLevelExplicit: Boolean(req.thinkingLevelExplicit),
-        selectors: this.config.selectors,
-        artifactDir: req.artifactDir,
-        logger: this.logger,
-      });
-      const modeVerified = selection.modeVerified;
-      const modelLabel = selection.modelLabel;
-      const thinkingLevelVerified = selection.thinkingLevelVerified;
-      for (const warnMsg of selection.warnings) {
-        hooks.onProgress?.({ kind: "warning", message: warnMsg });
-      }
-      this.logger.info("executeSend: mode_verified", {
-        job_id: req.jobId,
-        modeVerified,
-        modelLabel,
-        thinkingLevelVerified,
-      });
-
-      if (req.attachedPaths.length > 0) {
-        hooks.onProgress?.({
-          kind: "phase",
-          phase: "uploading",
-          detail: `${req.attachedPaths.length} file(s)`,
-        });
-        await attachFiles({
+      if (req.intent === "image") {
+        return executeImageGeneration({
           browser,
           page,
-          attachedPaths: req.attachedPaths,
-          selectors: this.config.selectors,
-          artifactDir: req.artifactDir,
+          composer,
+          req,
+          hooks,
+          config: this.config,
           logger: this.logger,
-        });
-        this.logger.info("executeSend: files_attached", {
-          job_id: req.jobId,
-          count: req.attachedPaths.length,
         });
       }
 
-      hooks.onProgress?.({
-        kind: "phase",
-        phase: "submitting",
-        detail: `prompt_chars=${req.finalPrompt.length}`,
-      });
-      const beforeResponsesCount = await insertPromptAndConfirmSend({
-        browser,
-        page,
-        composer,
-        finalPrompt: req.finalPrompt,
-        artifactDir: req.artifactDir,
-        jobId: req.jobId,
-        config: this.config,
-        logger: this.logger,
-      });
-
-      return pollStreamToVerdict({
-        browser,
-        page,
-        req,
-        hooks,
-        beforeResponsesCount,
-        modeVerified,
-        modelLabel,
-        thinkingLevelVerified,
-        initialWarnings: selection.warnings,
-        config: this.config,
-        logger: this.logger,
-      });
+      return this.executeStandardTurn(browser, page, composer, req, hooks);
     });
   }
 

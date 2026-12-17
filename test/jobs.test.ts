@@ -469,5 +469,32 @@ describe("JobManager", () => {
       wait_seconds: 5,
     });
     assert.equal(qaDefault.mode_requested, "chat");
+
+    const imageOutDir = fs.mkdtempSync(path.join(os.tmpdir(), "gemini-mcp-job-img-out-"));
+    const imgManager = new JobManager(
+      config,
+      new FakeDriver(config, { behavior: "fast", delayMs: 5 }),
+      createLogger(homeDir)
+    );
+    try {
+      const imgJob = await imgManager.submit({
+        ...makeBaseInput({
+          intent: "image",
+          prompt: "Draw a minimal paper plane icon",
+          image_output_dir: imageOutDir,
+        }),
+        mode: undefined,
+        wait_seconds: 5,
+      });
+      assert.equal(imgJob.status, "done");
+      assert.equal(imgJob.mode_requested, "chat");
+      assert.equal(imgJob.mode_verified, "chat");
+      assert.equal(imgJob.model_label, "Nano Banana");
+      assert.equal(imgJob.thinking_level_requested, undefined);
+      assert.equal(imgJob.saved_images?.length, 1);
+      assert.ok(fs.existsSync(imgJob.saved_images![0].path));
+    } finally {
+      fs.rmSync(imageOutDir, { recursive: true, force: true });
+    }
   });
 });

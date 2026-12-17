@@ -246,6 +246,44 @@
       "[aria-busy='true']",
       "mat-progress-bar",
       "bard-avatar[is-thinking='true']"
+    ],
+    "imageToolLabels": [
+      "制作图片",
+      "Create image",
+      "Generate image"
+    ],
+    "imageActiveChipLabels": [
+      "取消选择“图片”",
+      "取消选择\"图片\"",
+      "Deselect Image",
+      "图片",
+      "Image"
+    ],
+    "generatedImageContainer": [
+      "generated-image",
+      "single-image.generated-image",
+      "div.attachment-container.generated-images"
+    ],
+    "generatedImageElement": [
+      "generated-image img.image.loaded",
+      "single-image.generated-image img.image.loaded",
+      "generated-image img"
+    ],
+    "imageOverflowButton": [
+      "button[aria-label*='更多选项']",
+      "button[aria-label*='More options']"
+    ],
+    "imageDownloadButton": [
+      "button[aria-label*='下载完整尺寸']",
+      "button[aria-label*='Download full size']",
+      "button[aria-label*='下载图片']",
+      "button[aria-label*='Download image']"
+    ],
+    "imageDownloadMenuLabels": [
+      "下载",
+      "下载完整尺寸",
+      "Download",
+      "Download full size"
     ]
   }
 }

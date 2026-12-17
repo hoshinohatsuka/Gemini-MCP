@@ -87,7 +87,7 @@ export function buildPromptEnvelope(params: {
   const trimmedPrompt = params.prompt.trim();
   const trimmedDiff = params.diff?.trim();
 
-  if (params.rawPrompt) {
+  if (params.rawPrompt || params.intent === "image") {
     if (!trimmedDiff) return trimmedPrompt;
     const fence = safeFenceFor(trimmedDiff);
     return `${trimmedPrompt}\n\n${fence}diff\n${trimmedDiff}\n${fence}`;

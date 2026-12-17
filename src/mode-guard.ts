@@ -1,6 +1,6 @@
 import { Intent, McpToolError, Mode, SelectorsConfig, ThinkingLevel } from "./types.js";
 
-export const LOCKED_CHAT_INTENTS = new Set<Intent>(["qa"]);
+export const LOCKED_CHAT_INTENTS = new Set<Intent>(["qa", "image"]);
 export const TASK_DEFAULT_INTENTS = new Set<Intent>([
   "plan",
   "architecture",
@@ -47,9 +47,9 @@ export function validateRequestedMode(params: {
     if (LOCKED_CHAT_INTENTS.has(params.intent)) {
       throw new McpToolError(
         "MODE_GUARD_BLOCKED",
-        `Intent "${params.intent}" is hard-locked to mode="chat" for lightweight quick Q&A.`,
+        `Intent "${params.intent}" is hard-locked to mode="chat" (qa for quick Q&A; image generation requires Nano Banana 制作图片 inside Chat mode).`,
         {
-          hint: 'Keep mode="chat" for qa. Only intent="plan", "architecture", "review", or "light_edit" may use mode="task".',
+          hint: 'Keep mode="chat" for qa and image. Only intent="plan", "architecture", "review", or "light_edit" may use mode="task".',
         }
       );
     }

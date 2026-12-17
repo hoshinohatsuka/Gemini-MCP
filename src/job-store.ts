@@ -188,6 +188,7 @@ export function buildStatusSentinel(meta: JobMeta): JobStatusSentinel | null {
     ...(meta.thinking_level_verified
       ? { thinking_level_verified: meta.thinking_level_verified }
       : {}),
+    ...(meta.saved_images?.length ? { saved_images: meta.saved_images } : {}),
     warnings: [...meta.warnings],
     ...(meta.error ? { error: meta.error } : {}),
   };
@@ -204,6 +205,7 @@ function mergeSentinelIntoMeta(meta: JobMeta, sentinel: JobStatusSentinel): bool
   meta.model_label ??= sentinel.model_label;
   meta.thinking_level_requested ??= sentinel.thinking_level_requested;
   meta.thinking_level_verified ??= sentinel.thinking_level_verified;
+  meta.saved_images ??= sentinel.saved_images;
   meta.error ??= sentinel.error;
   for (const warning of sentinel.warnings ?? []) {
     if (!meta.warnings.includes(warning)) meta.warnings.push(warning);
@@ -469,6 +471,7 @@ export function assembleJobResult(params: {
     upload_summary: meta.upload_summary,
     files: meta.files,
     skipped_files: meta.skipped_files,
+    ...(meta.saved_images?.length ? { saved_images: meta.saved_images } : {}),
     ...inlineResponse,
     ...(progress ? { progress } : {}),
     ...(recovery ? { recovery } : {}),

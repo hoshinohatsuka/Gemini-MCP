@@ -1,4 +1,4 @@
-import { InspectReport, JobError, JobPhase, Mode, StatusReport, ThinkingLevel } from "./types.js";
+import { InspectReport, Intent, JobError, JobPhase, Mode, SavedImageEntry, StatusReport, ThinkingLevel } from "./types.js";
 
 export type DriverProgressEvent =
   | { kind: "phase"; phase: JobPhase; detail?: string }
@@ -8,6 +8,7 @@ export type DriverProgressEvent =
 export interface ExecuteSendRequest {
   jobId: string;
   artifactDir: string;
+  intent: Intent;
   finalPrompt: string;
   mode: Mode;
   attachedPaths: string[];
@@ -18,6 +19,7 @@ export interface ExecuteSendRequest {
   modelExplicit?: boolean;
   thinkingLevel?: ThinkingLevel;
   thinkingLevelExplicit?: boolean;
+  imageOutputDir?: string;
   includeThinking: boolean;
 }
 
@@ -34,6 +36,7 @@ export interface ExecuteSendOutcome {
   modeVerified: Mode;
   modelLabel?: string;
   thinkingLevelVerified?: string;
+  savedImages?: SavedImageEntry[];
   warnings: string[];
 }
 

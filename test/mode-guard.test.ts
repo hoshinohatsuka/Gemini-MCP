@@ -38,24 +38,28 @@ describe("mode-guard", () => {
       );
     }
 
-    assert.equal(
-      validateRequestedMode({ intent: "qa", allowTaskMode: true }),
-      "chat",
-      "Expected qa to default to chat"
-    );
+    for (const intent of ["qa", "image"] as const) {
+      assert.equal(
+        validateRequestedMode({ intent, allowTaskMode: true }),
+        "chat",
+        `Expected ${intent} to default to chat`
+      );
+    }
   });
 
-  it("hard-blocks task mode for qa intent only", () => {
-    assert.throws(
-      () =>
-        validateRequestedMode({
-          intent: "qa",
-          mode: "task",
-          taskReason: "Try letting web agent act autonomously",
-          allowTaskMode: true,
-        }),
-      (err: unknown) => err instanceof McpToolError && err.code === "MODE_GUARD_BLOCKED"
-    );
+  it("hard-blocks task mode for qa and image intents", () => {
+    for (const intent of ["qa", "image"] as const) {
+      assert.throws(
+        () =>
+          validateRequestedMode({
+            intent,
+            mode: "task",
+            taskReason: "Try letting web agent act autonomously",
+            allowTaskMode: true,
+          }),
+        (err: unknown) => err instanceof McpToolError && err.code === "MODE_GUARD_BLOCKED"
+      );
+    }
   });
 
   it("normalizes Chinese and English thinking levels cleanly", () => {

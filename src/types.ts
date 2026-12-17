@@ -1,4 +1,4 @@
-export type Intent = "plan" | "architecture" | "review" | "qa" | "light_edit";
+export type Intent = "plan" | "architecture" | "review" | "qa" | "light_edit" | "image";
 export type Mode = "chat" | "task";
 export type ThinkingLevel = "default" | "low" | "medium" | "high";
 export type UploadStrategy = "auto" | "attach" | "bundle";
@@ -140,6 +140,13 @@ export interface SelectorsConfig {
   responseContainer: string[];
   thinkingSelectors: string[];
   streamingIndicators: string[];
+  imageToolLabels?: string[];
+  imageActiveChipLabels?: string[];
+  generatedImageContainer?: string[];
+  generatedImageElement?: string[];
+  imageOverflowButton?: string[];
+  imageDownloadButton?: string[];
+  imageDownloadMenuLabels?: string[];
 }
 
 export interface ConfigLayerInfo {
@@ -199,9 +206,42 @@ export interface UploadSummary {
 export interface PreparedUpload {
   files: FileManifestEntry[];
   skipped_files: SkippedFileEntry[];
+  saved_images?: SavedImageEntry[];
   warnings: string[];
   upload_summary: UploadSummary;
   attached_paths: string[];
+}
+
+export interface SavedImageEntry {
+  path: string;
+  filename: string;
+  bytes: number;
+  source: "download" | "element_screenshot";
+}
+
+export interface StagedUploadEntry {
+  filename: string;
+  staged_path: string;
+  source_path: string;
+  bytes: number;
+}
+
+export interface PrepareContextResult {
+  ok: true;
+  prep_id: string;
+  artifact_dir: string;
+  intent: Intent;
+  mode_recommended: Mode;
+  model_recommended?: string;
+  thinking_level_recommended?: ThinkingLevel;
+  final_prompt: string;
+  prompt_file: string;
+  staged_uploads: StagedUploadEntry[];
+  upload_summary: UploadSummary;
+  files: FileManifestEntry[];
+  skipped_files: SkippedFileEntry[];
+  warnings: string[];
+  built_in_browser_guide: string[];
 }
 
 export interface SendInput {
@@ -228,6 +268,7 @@ export interface SendInput {
   include_changed_files?: boolean;
   include_git_diff?: boolean;
   git_base?: string;
+  image_output_dir?: string;
   include_thinking: boolean;
   wait_seconds?: number;
 }
@@ -310,6 +351,7 @@ export interface JobResult {
   response_markdown?: string;
   response_file?: string;
   response_truncated?: boolean;
+  saved_images?: SavedImageEntry[];
   progress?: JobProgressSnapshot;
   recovery?: JobRecoveryHint;
   warnings: string[];
@@ -328,6 +370,7 @@ export interface JobStatusSentinel {
   model_label?: string;
   thinking_level_requested?: ThinkingLevel;
   thinking_level_verified?: string;
+  saved_images?: SavedImageEntry[];
   warnings?: string[];
   error?: JobError;
 }
@@ -347,6 +390,7 @@ export interface JobMeta {
   upload_summary: UploadSummary;
   files: FileManifestEntry[];
   skipped_files: SkippedFileEntry[];
+  saved_images?: SavedImageEntry[];
   warnings: string[];
   include_thinking: boolean;
   created_at: string;

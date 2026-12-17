@@ -52,7 +52,7 @@ describe("envelope", () => {
     assert.ok(out.includes("+new"));
   });
 
-  it("bypasses template when rawPrompt is true", () => {
+  it("bypasses template for rawPrompt and image intent", () => {
     const out = buildPromptEnvelope({
       prompt: "Just answer concisely.",
       intent: "qa",
@@ -63,6 +63,16 @@ describe("envelope", () => {
       rawPrompt: true,
     });
     assert.equal(out, "Just answer concisely.");
+
+    const imgOut = buildPromptEnvelope({
+      prompt: "画一只极简小白猫",
+      intent: "image",
+      language: "zh",
+      files: [],
+      strategyUsed: "none",
+      rawPrompt: false,
+    });
+    assert.equal(imgOut, "画一只极简小白猫");
   });
 
   it("passes through optional taskReason into structured envelope when provided", () => {

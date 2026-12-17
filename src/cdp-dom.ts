@@ -54,6 +54,30 @@ export async function anyVisible(page: Page, selectors: string[]): Promise<boole
   return (await firstVisible(page, selectors)) !== null;
 }
 
+async function hasHeaderSignInButton(page: Page, loginButtonTexts: string[]): Promise<boolean> {
+  return page
+    .evaluate((labels) => {
+      const normalized = labels.map((l) => l.trim().toLowerCase()).filter(Boolean);
+      const vw = window.innerWidth || 1280;
+      const nodes = document.querySelectorAll("a, button");
+      for (const el of nodes) {
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0 || rect.top > 120 || rect.left < vw * 0.5) {
+          continue;
+        }
+        const style = window.getComputedStyle(el);
+        if (style.visibility === "hidden" || style.display === "none") continue;
+        const text = (el.textContent ?? "").trim().toLowerCase();
+        const aria = (el.getAttribute("aria-label") ?? "").trim().toLowerCase();
+        if (normalized.some((l) => text === l || aria === l)) {
+          return true;
+        }
+      }
+      return false;
+    }, loginButtonTexts)
+    .catch(() => false);
+}
+
 export async function detectAuthOrCaptcha(
   page: Page,
   selectors: SelectorsConfig
@@ -67,6 +91,9 @@ export async function detectAuthOrCaptcha(
   }
   if (await anyVisible(page, captchaIndicators)) {
     return "human_verification_required";
+  }
+  if (await hasHeaderSignInButton(page, loginButtonTexts)) {
+    return "login_required";
   }
 
   const composerVisible = await anyVisible(page, composer);
