@@ -18,6 +18,8 @@ import {
   UploadStrategy,
 } from "./types.js";
 
+const DEFAULT_MAX_INLINE_CONTEXT_BYTES = 120_000;
+
 export interface PrepareContextInput {
   prompt: string;
   intent: Intent;
@@ -38,6 +40,8 @@ export interface PrepareContextInput {
   model?: string;
   thinking_level?: ThinkingLevel | "低" | "中" | "高";
   stage_uploads_dir?: string;
+  inline_text?: boolean;
+  max_inline_context_bytes?: number;
 }
 
 function makePrepId(): string {
@@ -98,24 +102,109 @@ function stageAttachedFiles(
   return staged;
 }
 
+function isGeneratedBundleFile(filePath: string, artifactDir: string): boolean {
+  return (
+    isPathInside(filePath, artifactDir) &&
+    /^context-bundle(-\d+)?\.md$/i.test(path.basename(filePath))
+  );
+}
+
+interface InlineResolution {
+  finalPrompt: string;
+  inlinedText: boolean;
+  inlinedTextBytes?: number;
+  pathsToStage: string[];
+  warnings: string[];
+}
+
+function resolveInlineContextDecision(params: {
+  basePrompt: string;
+  attachedPaths: string[];
+  artifactDir: string;
+  inlineTextEnabled: boolean;
+  maxInlineBytes: number;
+  language: OutputLanguage;
+  baseWarnings: string[];
+}): InlineResolution {
+  const {
+    basePrompt,
+    attachedPaths,
+    artifactDir,
+    inlineTextEnabled,
+    maxInlineBytes,
+    language,
+    baseWarnings,
+  } = params;
+  const warnings = [...baseWarnings];
+  const bundlePaths = attachedPaths.filter((p) => isGeneratedBundleFile(p, artifactDir));
+  const nonBundlePaths = attachedPaths.filter((p) => !isGeneratedBundleFile(p, artifactDir));
+
+  let finalPrompt = basePrompt;
+  let inlinedText = false;
+  let inlinedTextBytes: number | undefined;
+  let pathsToStage = attachedPaths;
+
+  if (inlineTextEnabled && bundlePaths.length > 0) {
+    const combinedBundle = bundlePaths.map((p) => fs.readFileSync(p, "utf8")).join("\n\n");
+    const bundleBytes = Buffer.byteLength(combinedBundle, "utf8");
+    if (bundleBytes <= maxInlineBytes) {
+      const heading =
+        language === "en"
+          ? "## Inlined Context Files (Embedded Directly in Prompt)"
+          : "## 内联上下文文件内容（已直接随提示词提供，无需上传附件）";
+      finalPrompt = `${basePrompt}\n\n---\n\n${heading}\n\n${combinedBundle}`;
+      inlinedText = true;
+      inlinedTextBytes = bundleBytes;
+      pathsToStage = nonBundlePaths;
+    } else {
+      warnings.push(
+        `Bundled text context (${bundleBytes} bytes) exceeds max_inline_context_bytes (${maxInlineBytes} bytes); skipped inline embedding. Since Antigravity's built-in browser blocks setInputFiles on https://gemini.google.com, use Chrome 9222 CDP gemini_send instead (recommended_track='cdp').`
+      );
+    }
+  }
+
+  if (inlineTextEnabled && nonBundlePaths.length > 0) {
+    warnings.push(
+      `Non-text/media attachment(s) (${nonBundlePaths.length}) cannot be inlined into the prompt and Antigravity's built-in browser blocks setInputFiles on https://gemini.google.com; use Chrome 9222 CDP gemini_send for native file uploads (recommended_track='cdp').`
+    );
+  }
+
+  return { finalPrompt, inlinedText, inlinedTextBytes, pathsToStage, warnings };
+}
+
 function buildBuiltInBrowserGuide(params: {
   intent: Intent;
   modeRecommended: Mode;
   modelRecommended?: string;
   thinkingRecommended?: ThinkingLevel;
   stagedUploads: StagedUploadEntry[];
+  inlinedText: boolean;
+  requiresCdpUpload: boolean;
 }): string[] {
-  const { intent, modeRecommended, modelRecommended, thinkingRecommended, stagedUploads } = params;
-  const uploadHint =
-    stagedUploads.length > 0
-      ? `Upload staged file(s) via '+' -> '上传文件' (pass bare single-segment names: ${stagedUploads.map((u) => u.filename).join(", ")}).`
-      : "No file upload required unless adding visual references.";
+  const {
+    intent,
+    modeRecommended,
+    modelRecommended,
+    thinkingRecommended,
+    stagedUploads,
+    inlinedText,
+    requiresCdpUpload,
+  } = params;
+
+  const uploadHint = requiresCdpUpload
+    ? `WARNING: File upload via setInputFiles is blocked by Antigravity's built-in browser host on https://gemini.google.com (protected auth origin). Use Chrome 9222 CDP \`gemini_send\` instead for attachment(s)${
+        stagedUploads.length > 0 ? `: ${stagedUploads.map((u) => u.filename).join(", ")}` : "."
+      }`
+    : inlinedText
+      ? "All text file context has been inlined directly inside `final_prompt`. Submit via `.fill(final_prompt)` with ZERO file uploads (`setInputFiles`)."
+      : "No file upload required; submit prompt directly via `.fill(final_prompt)`.";
 
   if (intent === "image") {
     return [
+      ...(requiresCdpUpload ? [uploadHint] : []),
       "Open or reuse a dedicated Antigravity `browser` subagent (`Role=\"Gemini Web Assistant\"`, `Model=\"flash\"`) targeting `https://gemini.google.com/app` in an isolated tab so project tabs remain undisturbed.",
       "Ensure `对话` (Chat) mode is active, click `+` (`上传和工具`) -> `制作图片` (`menuitemcheckbox`), and confirm the `图片` (banana icon) chip appears.",
-      uploadHint,
+      ...(!requiresCdpUpload ? [uploadHint] : []),
       "Populate the image prompt via `.fill(final_prompt)` (narrow built-in browser viewports can hit `no_own_hit_point` on `.click()`), then click `发送`.",
       "Wait until `停止回答` disappears and `<generated-image> img.image.loaded` renders, then click `更多选项` (`...`) -> `下载` to save the full-resolution image (pause and ask the user if Google sign-in or download permission prompt appears).",
     ];
@@ -124,20 +213,69 @@ function buildBuiltInBrowserGuide(params: {
   if (modeRecommended === "task") {
     const targetThink = thinkingRecommended && thinkingRecommended !== "default" ? thinkingRecommended : "high";
     return [
+      ...(requiresCdpUpload ? [uploadHint] : []),
       "Open or reuse a dedicated Antigravity `browser` subagent (`Role=\"Gemini Web Assistant\"`, `Model=\"flash\"`) targeting `https://gemini.google.com/app` in an isolated tab so project tabs remain undisturbed.",
       `On a new thread, ensure \`对话\` view first so the thinking submenu is visible, open \`bard-mode-menu-button\`, select "${modelRecommended ?? "Neon"}" and hover \`思考等级\` -> pick "${targetThink}" (高/中/低), then click \`任务\` and re-check the model stays "${modelRecommended ?? "Neon"}".`,
-      uploadHint,
+      ...(!requiresCdpUpload ? [uploadHint] : []),
       "Populate the prompt via `.fill(final_prompt)`, click `发送`, wait for `停止回答` to clear, and read the full `<model-response>` Markdown carefully.",
       "Reuse this same `browser` subagent via `send_message` after local edits to run follow-up changed-file `review` in the same thread.",
     ];
   }
 
   return [
+    ...(requiresCdpUpload ? [uploadHint] : []),
     "Open or reuse a dedicated Antigravity `browser` subagent (`Role=\"Gemini Web Assistant\"`, `Model=\"flash\"`) targeting `https://gemini.google.com/app` in an isolated tab.",
     `Verify \`对话\` (Chat) mode, select "${modelRecommended ?? "Neon"}" and thinking level "${thinkingRecommended ?? "high"}".`,
-    uploadHint,
+    ...(!requiresCdpUpload ? [uploadHint] : []),
     "Populate the prompt via `.fill(final_prompt)`, click `发送`, wait for completion, and read `<model-response>`.",
   ];
+}
+
+function writePreparedArtifacts(params: {
+  artifactDir: string;
+  prepId: string;
+  intent: Intent;
+  modeRecommended: Mode;
+  recommendedTrack: "built_in_browser" | "cdp";
+  inlineRes: InlineResolution;
+  requiresCdpUpload: boolean;
+  prepared: Awaited<ReturnType<typeof prepareSendSubmission>>["prepared"];
+}): string {
+  const {
+    artifactDir,
+    prepId,
+    intent,
+    modeRecommended,
+    recommendedTrack,
+    inlineRes,
+    requiresCdpUpload,
+    prepared,
+  } = params;
+  const promptFile = path.join(artifactDir, "prompt.md");
+  fs.writeFileSync(promptFile, inlineRes.finalPrompt, "utf8");
+  fs.writeFileSync(
+    path.join(artifactDir, "manifest.json"),
+    JSON.stringify(
+      {
+        prep_id: prepId,
+        intent,
+        mode_recommended: modeRecommended,
+        recommended_track: recommendedTrack,
+        inlined_text: inlineRes.inlinedText,
+        ...(inlineRes.inlinedTextBytes !== undefined
+          ? { inlined_text_bytes: inlineRes.inlinedTextBytes }
+          : {}),
+        requires_cdp_upload: requiresCdpUpload,
+        upload_summary: prepared.upload_summary,
+        files: prepared.files,
+        skipped_files: prepared.skipped_files,
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+  return promptFile;
 }
 
 export async function prepareContextForBrowser(
@@ -156,6 +294,9 @@ export async function prepareContextForBrowser(
   const artifactDir = path.join(config.homeDir, "prepared", prepId);
   fs.mkdirSync(artifactDir, { recursive: true });
 
+  const inlineTextEnabled = input.inline_text ?? true;
+  const maxInlineBytes = input.max_inline_context_bytes ?? DEFAULT_MAX_INLINE_CONTEXT_BYTES;
+
   const normalizedSendInput: SendInput = {
     prompt: input.prompt,
     intent: input.intent,
@@ -168,7 +309,7 @@ export async function prepareContextForBrowser(
     files: input.files,
     directories: input.directories,
     base_dir: input.base_dir,
-    upload_strategy: input.upload_strategy,
+    upload_strategy: inlineTextEnabled ? "bundle" : input.upload_strategy,
     include_line_numbers: input.include_line_numbers,
     truncate_large_files: input.truncate_large_files,
     raw_prompt: input.raw_prompt,
@@ -192,29 +333,30 @@ export async function prepareContextForBrowser(
     throw err;
   }
 
-  const promptFile = path.join(artifactDir, "prompt.md");
-  fs.writeFileSync(promptFile, submission.finalPrompt, "utf8");
-  fs.writeFileSync(
-    path.join(artifactDir, "manifest.json"),
-    JSON.stringify(
-      {
-        prep_id: prepId,
-        intent: input.intent,
-        mode_recommended: modeRecommended,
-        upload_summary: submission.prepared.upload_summary,
-        files: submission.prepared.files,
-        skipped_files: submission.prepared.skipped_files,
-      },
-      null,
-      2
-    ),
-    "utf8"
-  );
+  const inlineRes = resolveInlineContextDecision({
+    basePrompt: submission.finalPrompt,
+    attachedPaths: submission.prepared.attached_paths,
+    artifactDir,
+    inlineTextEnabled,
+    maxInlineBytes,
+    language: input.language,
+    baseWarnings: submission.prepared.warnings,
+  });
 
-  const stagedUploads = stageAttachedFiles(
-    submission.prepared.attached_paths,
-    input.stage_uploads_dir
-  );
+  const requiresCdpUpload = inlineRes.pathsToStage.length > 0;
+  const recommendedTrack: "built_in_browser" | "cdp" = requiresCdpUpload ? "cdp" : "built_in_browser";
+  const stagedUploads = stageAttachedFiles(inlineRes.pathsToStage, input.stage_uploads_dir);
+  const promptFile = writePreparedArtifacts({
+    artifactDir,
+    prepId,
+    intent: input.intent,
+    modeRecommended,
+    recommendedTrack,
+    inlineRes,
+    requiresCdpUpload,
+    prepared: submission.prepared,
+  });
+
   const modelRecommended =
     input.intent === "image" ? "Nano Banana (制作图片)" : submission.effectiveModel;
   const thinkingRecommended =
@@ -228,19 +370,27 @@ export async function prepareContextForBrowser(
     mode_recommended: modeRecommended,
     ...(modelRecommended ? { model_recommended: modelRecommended } : {}),
     ...(thinkingRecommended ? { thinking_level_recommended: thinkingRecommended } : {}),
-    final_prompt: submission.finalPrompt,
+    recommended_track: recommendedTrack,
+    inlined_text: inlineRes.inlinedText,
+    ...(inlineRes.inlinedTextBytes !== undefined
+      ? { inlined_text_bytes: inlineRes.inlinedTextBytes }
+      : {}),
+    requires_cdp_upload: requiresCdpUpload,
+    final_prompt: inlineRes.finalPrompt,
     prompt_file: promptFile,
     staged_uploads: stagedUploads,
     upload_summary: submission.prepared.upload_summary,
     files: submission.prepared.files,
     skipped_files: submission.prepared.skipped_files,
-    warnings: submission.prepared.warnings,
+    warnings: inlineRes.warnings,
     built_in_browser_guide: buildBuiltInBrowserGuide({
       intent: input.intent,
       modeRecommended,
       modelRecommended,
       thinkingRecommended,
       stagedUploads,
+      inlinedText: inlineRes.inlinedText,
+      requiresCdpUpload,
     }),
   };
 }

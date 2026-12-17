@@ -8,33 +8,37 @@ description: |
 
 核心分工：**Antigravity** 擅长本地上下文整理、脱敏筛选、改代码与跑测试验证；**Gemini Web** 承接高额度消耗的核心文件规划、架构设计、改后代码 Review 与 Nano Banana 网页生图。
 
-## 轨道选择（方案 A 双轨制）
+## 轨道选择（方案 A 双轨智能分流）
 
-- **首选主轨（Antigravity 内置浏览器原生操作）**：当在 Antigravity 中协作（或项目本身也在使用浏览器需要互不干扰时），优先调用 `gemini_prepare_context` 准备结构化提示词与单段文件名上传素材，再委派 **独立 Role 的 `browser` 子代理** 新开隔离标签页访问 `https://gemini.google.com/app`，通过**模拟点击与 DOM 审查**直接完成对话/任务交互与下载（自带隔离 tab，与项目页面并行不冲突）。
-- **兼容备选轨（本地 Chrome CDP `9222`）**：在其他无内置浏览器的宿主（Claude Code / Codex / Cursor）或需要后台异步排队批处理时，继续使用 `gemini_open` + `gemini_send` + `gemini_result` + `gemini_cancel`。
+- **首选主轨（Antigravity 内置浏览器 —— 免上传文本内联 / 纯文生图）**：
+  - 实测确认 Antigravity 内置浏览器宿主会将 `https://gemini.google.com` 归类为**受保护认证域**，硬拦截浏览器子代理的 `setInputFiles` 文件上传 API（`NAVIGATION_NEEDS_PERMISSION`）。
+  - 因此 `gemini_prepare_context` 默认启用 **`inline_text: true`**（上限 `max_inline_context_bytes: 120000`，约 120 KiB）：自动把多文件目录树、`sha256` 清单、带行号源代码块与脱敏 Diff 直接内联嵌入 `final_prompt`，返回 **`recommended_track: "built_in_browser"`** 与 `requires_cdp_upload: false`，让独立 `browser` 子代理在新开隔离标签页中仅用 `.fill(final_prompt)` + 模拟点击即可零上传完成交互，与主项目正在使用的内置浏览器完全互不干扰。
+  - 纯文生图（`intent="image"` 且不带参考图）也直接在内置浏览器隔离标签页运行。
+- **自动切轨（Chrome `9222` CDP 轨 —— 原生文件/媒体/超大图包上传）**：
+  - 当包含图片/PDF/Nano Banana 参考图、非文本二进制文件或合并文本超出 `max_inline_context_bytes` 时，`gemini_prepare_context` 会自动返回 **`recommended_track: "cdp"`** 与 **`requires_cdp_upload: true`** 并给出明确 `warnings` 提示；此时（以及其他无内置浏览器的宿主如 Claude Code / Codex / Cursor、或需要后台排队批处理时）直接改用 Chrome `9222` CDP 工具 **`gemini_open` + `gemini_send` + `gemini_result` + `gemini_cancel`** 完成原生附件上传。
 
 ---
 
 ## 主轨：Antigravity 内置浏览器协同四步闭环
 
-### 1. 本地定位核心文件并调用 `gemini_prepare_context` 暂存上下文
-- 先明确目标 `intent`（`"plan"` / `"architecture"` / `"review"` / `"light_edit"` / `"qa"` / `"image"`）与核心文件/Git 改动范围，**避免直接手动大段粘贴源码或泄露密钥**。
-- 调用 MCP 工具 `gemini_prepare_context`（复用与 `gemini_send` 相同的敏感情报过滤、Git 改动采集、Diff 提取与 Markdown 上下文包打包逻辑）：
-  - 传入 `stage_uploads_dir: "<Artifact Directory>/browser_sandbox/uploads"`（正斜杠路径）；
-  - 返回结果包含脱敏/打包后的**完整结构化提示词**、已转为**无路径冲突单段文件名**的 `staged_uploads` 清单（自动写入上述 `uploads/` 目录）以及可执行的 `built_in_browser_guide`。
+### 1. 本地定位核心文件并调用 `gemini_prepare_context`（默认 `inline_text: true` 免上传）
+- 先明确目标 `intent`（`"plan"` / `"architecture"` / `"review"` / `"light_edit"` / `"qa"` / `"image"`）与核心文件/Git 改动范围，**避免手动复制大段未经脱敏过滤的代码或泄露密钥**。
+- 调用 MCP 工具 `gemini_prepare_context`（复用与 `gemini_send` 相同的敏感文件拦截、Git 改动采集、Diff 提取与 Markdown 打包逻辑）：
+  - 默认 `inline_text: true` 时无需传上传目录，文本上下文会直接内联进 `final_prompt`，并返回 `recommended_track: "built_in_browser"`、`inlined_text: true`、`inlined_text_bytes`、`requires_cdp_upload: false` 与 `built_in_browser_guide`。
+  - 若返回值提示 **`recommended_track: "cdp"`**（说明含无法内联的媒体/参考图/PDF，或文本包超出 `max_inline_context_bytes`），请**不要**强行在内置浏览器调 `setInputFiles`，直接改调 `gemini_send(...)` 走 Chrome `9222` CDP 轨上传。
 
-### 2. 委派独立 `browser` 子代理（隔离标签页 + 模拟点击 + DOM 审查）
+### 2. 委派独立 `browser` 子代理（隔离标签页 + `.fill()` 零上传提交 + DOM 审查）
 - 使用 `invoke_subagent(TypeName="browser", Role="Gemini Web Assistant", Model="flash", ...)` 创建独立身份的浏览器子代理；每次委派都自带隔离的 `agent-tab-*` 标签页，不干扰主项目正在访问的本地预览页或文档页。
 - **内置浏览器实测关键操作准则**：
   - 打开 `https://gemini.google.com/app`；若未登录（页面出现右上角 `登录` / `Sign in`）或出现人机验证，**立即暂停并请主人在可见浏览器标签页手动完成后再 `send_message` 恢复**（严禁绕过登录或验证码）。
   - **模式与模型设置顺序（Task 先切 Chat 设 `Neon` + `高`，再进 `任务`）**：
     - `plan` / `architecture` / `review` / `light_edit` 默认走 **`任务`（`task`）** 模式；新建 `task` 会话时若当前无模型选择器，先确保在 `对话` 模式下把模型选为 **`Neon`**、思考程度选为 **`高`**，再点工具栏 `任务`（`task`）进入任务模式并核对。
     - `qa` 与 `image` 严格保持在 **`对话`（`chat`）** 模式。
-  - **输入与上传技巧**：
-    - 若窄屏视口下直接点击输入框 `textbox "为 Gemini 输入提示"` 偶发 `no_own_hit_point` 报错，优先改用 `.fill(prompt)` 写入提示词；
-    - 上传 `staged_uploads` 中的文件时，仅传单段文件名（例如 `bundle.md` 或 `screen.png`），配合 `+`（`上传和工具`）→ `上传文件` 触发 `fileChooser.setFiles`。
+  - **提示词输入与上传边界**：
+    - 若窄屏视口下直接点击输入框 `textbox "为 Gemini 输入提示"` 偶发 `no_own_hit_point` 报错，直接用 **`.fill(final_prompt)`** 填入内联后的完整提示词；
+    - **严禁在内置浏览器子代理里对 `https://gemini.google.com` 调用 `setInputFiles`**（宿主安全策略会报 `NAVIGATION_NEEDS_PERMISSION` 拦截）；凡需传文件/图片参考图/PDF 附件的任务一律交由 Chrome `9222` CDP `gemini_send`。
   - **Nano Banana 网页生图与下载链路**：
-    - 确保处于 **`对话`** 模式 → 点击 `+`（`上传和工具`）→ 点击 **`制作图片`** → 确认输入框上方出现 **`图片`** 激活标签（`close 图片`）→ 若有参考图则上传，再用 `.fill()` 填入生图提示词并发送；
+    - 确保处于 **`对话`** 模式 → 点击 `+`（`上传和工具`）→ 点击 **`制作图片`** → 确认输入框上方出现 **`图片`** 激活标签（`close 图片`）→ 用 `.fill()` 填入纯文生图提示词并发送（需要传参考图垫图时走 Chrome `9222` CDP `gemini_send(intent="image", files=[...])`）；
     - 等待 `<generated-image>` → `<single-image>` → `img.image.loaded` 渲染完成；
     - 优先点击生成图卡片上的 `更多选项`（`aria-label="更多选项"`）→ `下载` 获取原图（注意：内置浏览器首次下载会弹出 `DOWNLOAD_NEEDS_PERMISSION` 权限确认，需请主人批准；无原图下载入口时再对图片元素截图兜底）。
 
@@ -42,7 +46,7 @@ description: |
 - 读取 `browser` 子代理返回的详细方案，在本地修改源码并运行构建、Lint 与单元测试验证。
 
 ### 4. 改后代码一键送 Gemini Review
-- 改完后再次调用 `gemini_prepare_context(intent="review", base_dir=..., include_changed_files=true, include_git_diff=true, stage_uploads_dir="<Artifact Directory>/browser_sandbox/uploads")`，继续通过 `send_message` 唤醒同一个 Gemini `browser` 子代理在原会话线程中上传改动文件与 Diff 进行 Review。
+- 改完后再次调用 `gemini_prepare_context(intent="review", base_dir=..., include_changed_files=true, include_git_diff=true)`：若返回 `recommended_track: "built_in_browser"`，通过 `send_message` 唤醒同一个 Gemini `browser` 子代理在原会话线程用 `.fill(final_prompt)` 提交改动代码与 Diff；若超出 `max_inline_context_bytes` 导致 `recommended_track: "cdp"`，则切回 `gemini_send(intent="review", continue_last=true, include_changed_files=true, include_git_diff=true)` 走 9222 上传打包后的 `context-bundle.md`。
 
 ---
 

@@ -3,12 +3,12 @@
   "name": "gemini-web",
   "displayName": "Gemini Web MCP",
   "version": "0.1.0",
-  "description": "Dual-track Antigravity built-in browser staging + CDP MCP bridge for Gemini Web planning, architecture, post-edit review (Task/Neon/High defaults), QA, and Nano Banana image generation.",
+  "description": "Dual-track Antigravity built-in browser inline-context + CDP native-upload MCP bridge for Gemini Web planning, architecture, post-edit review (Task/Neon/High defaults), QA, and Nano Banana image generation.",
   "repository": "https://github.com/hoshinohatsuka/Gemini-MCP",
   "suggestedPrompts": [
-    "Stage core files with gemini_prepare_context and open Gemini Web in an isolated Antigravity built-in browser tab",
+    "Prepare text context with gemini_prepare_context (inline_text=true) and open Gemini Web in an isolated Antigravity built-in browser tab",
     "Check CDP readiness with gemini_status (confirm Neon + high thinking defaults)",
-    "Generate an image with Nano Banana via gemini_send(intent='image') or the built-in browser",
-    "Upload locally modified files and git diff for review via gemini_prepare_context or gemini_send(intent='review', continue_last=true, include_changed_files=true, include_git_diff=true)"
+    "Generate an image with Nano Banana via gemini_send(intent='image') or prompt-only in the built-in browser",
+    "Review locally modified files and git diff via gemini_prepare_context (inlined) or gemini_send(intent='review', continue_last=true, include_changed_files=true, include_git_diff=true) over CDP"
   ]
 }

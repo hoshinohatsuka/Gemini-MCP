@@ -280,29 +280,68 @@ describe("stdio MCP integration", () => {
       try {
         fs.writeFileSync(path.join(prepHome, "core.ts"), "export const core = 1;\n", "utf8");
         const stageDir = path.join(prepHome, "staged");
-        const prepRes = await client.request(11, "tools/call", {
+
+        const prepInlineRes = await client.request(11, "tools/call", {
           name: "gemini_prepare_context",
           arguments: {
-            prompt: "Plan core module upgrade",
+            prompt: "Plan core module upgrade (default inline_text=true)",
             intent: "plan",
             base_dir: prepHome,
             files: ["core.ts"],
             stage_uploads_dir: stageDir,
           },
         });
-        assert.notEqual(prepRes.result?.isError, true);
-        const prepText = ((prepRes.result?.content as Array<{ text: string }>)[0] ?? {}).text;
-        const prepJson = JSON.parse(prepText) as {
+        assert.notEqual(prepInlineRes.result?.isError, true);
+        const prepInlineText = (
+          (prepInlineRes.result?.content as Array<{ text: string }>)[0] ?? {}
+        ).text;
+        const prepInlineJson = JSON.parse(prepInlineText) as {
           ok: boolean;
           mode_recommended: string;
           model_recommended?: string;
+          recommended_track: string;
+          inlined_text: boolean;
+          requires_cdp_upload: boolean;
+          final_prompt: string;
           staged_uploads: Array<{ filename: string; staged_path: string }>;
         };
-        assert.equal(prepJson.ok, true);
-        assert.equal(prepJson.mode_recommended, "task");
-        assert.equal(prepJson.model_recommended, "Neon");
-        assert.equal(prepJson.staged_uploads[0].filename, "core.ts");
-        assert.equal(fs.existsSync(prepJson.staged_uploads[0].staged_path), true);
+        assert.equal(prepInlineJson.ok, true);
+        assert.equal(prepInlineJson.mode_recommended, "task");
+        assert.equal(prepInlineJson.model_recommended, "Neon");
+        assert.equal(prepInlineJson.inlined_text, true);
+        assert.equal(prepInlineJson.requires_cdp_upload, false);
+        assert.equal(prepInlineJson.recommended_track, "built_in_browser");
+        assert.equal(prepInlineJson.staged_uploads.length, 0);
+        assert.ok(prepInlineJson.final_prompt.includes("export const core = 1;"));
+
+        const prepStageRes = await client.request(12, "tools/call", {
+          name: "gemini_prepare_context",
+          arguments: {
+            prompt: "Plan core module upgrade (inline_text=false)",
+            intent: "plan",
+            base_dir: prepHome,
+            files: ["core.ts"],
+            stage_uploads_dir: stageDir,
+            inline_text: false,
+          },
+        });
+        assert.notEqual(prepStageRes.result?.isError, true);
+        const prepStageText = (
+          (prepStageRes.result?.content as Array<{ text: string }>)[0] ?? {}
+        ).text;
+        const prepStageJson = JSON.parse(prepStageText) as {
+          ok: boolean;
+          recommended_track: string;
+          inlined_text: boolean;
+          requires_cdp_upload: boolean;
+          staged_uploads: Array<{ filename: string; staged_path: string }>;
+        };
+        assert.equal(prepStageJson.ok, true);
+        assert.equal(prepStageJson.inlined_text, false);
+        assert.equal(prepStageJson.requires_cdp_upload, true);
+        assert.equal(prepStageJson.recommended_track, "cdp");
+        assert.equal(prepStageJson.staged_uploads[0].filename, "core.ts");
+        assert.equal(fs.existsSync(prepStageJson.staged_uploads[0].staged_path), true);
       } finally {
         fs.rmSync(prepHome, { recursive: true, force: true });
       }

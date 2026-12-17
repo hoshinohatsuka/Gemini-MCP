@@ -234,6 +234,10 @@ export interface PrepareContextResult {
   mode_recommended: Mode;
   model_recommended?: string;
   thinking_level_recommended?: ThinkingLevel;
+  recommended_track: "built_in_browser" | "cdp";
+  inlined_text: boolean;
+  inlined_text_bytes?: number;
+  requires_cdp_upload: boolean;
   final_prompt: string;
   prompt_file: string;
   staged_uploads: StagedUploadEntry[];

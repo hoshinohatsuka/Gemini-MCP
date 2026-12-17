@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 describe("prepareContextForBrowser (built-in browser staging)", () => {
-  it("stages core files cleanly, disambiguates colliding basenames, and emits Task/Neon/High guidance", async () => {
+  it("stages core files cleanly when inline_text=false, disambiguates colliding basenames, and sets recommended_track='cdp'", async () => {
     const homeDir = makeTempDir("gemini-prep-home-");
     const wsDir = makeTempDir("gemini-prep-ws-");
     const stageDir = makeTempDir("gemini-prep-stage-");
@@ -50,6 +50,7 @@ describe("prepareContextForBrowser (built-in browser staging)", () => {
         raw_prompt: false,
         language: "zh",
         stage_uploads_dir: stageDir,
+        inline_text: false,
       },
       cfg
     );
@@ -58,6 +59,9 @@ describe("prepareContextForBrowser (built-in browser staging)", () => {
     assert.equal(res.mode_recommended, "task");
     assert.equal(res.model_recommended, "Neon");
     assert.equal(res.thinking_level_recommended, "high");
+    assert.equal(res.inlined_text, false);
+    assert.equal(res.requires_cdp_upload, true);
+    assert.equal(res.recommended_track, "cdp");
     assert.equal(res.staged_uploads.length, 2);
     assert.deepEqual(
       res.staged_uploads.map((s) => s.filename),
@@ -69,7 +73,7 @@ describe("prepareContextForBrowser (built-in browser staging)", () => {
     assert.ok(res.built_in_browser_guide.some((g) => g.includes("index.ts, index-2.ts")));
   });
 
-  it("collects Git changed files & diff for built-in browser review while blocking secrets", async () => {
+  it("inlines Git changed files & diff directly into final_prompt by default while blocking secrets", async () => {
     const homeDir = makeTempDir("gemini-prep-git-home-");
     const repoDir = makeTempDir("gemini-prep-git-repo-");
     const stageDir = makeTempDir("gemini-prep-git-stage-");
@@ -105,7 +109,7 @@ describe("prepareContextForBrowser (built-in browser staging)", () => {
         base_dir: repoDir,
         include_changed_files: true,
         include_git_diff: true,
-        upload_strategy: "bundle",
+        upload_strategy: "auto",
         truncate_large_files: false,
         raw_prompt: false,
         language: "en",
@@ -115,19 +119,39 @@ describe("prepareContextForBrowser (built-in browser staging)", () => {
     );
 
     assert.equal(res.mode_recommended, "task");
+    assert.equal(res.inlined_text, true);
+    assert.ok((res.inlined_text_bytes ?? 0) > 0);
+    assert.equal(res.requires_cdp_upload, false);
+    assert.equal(res.recommended_track, "built_in_browser");
+    assert.equal(res.staged_uploads.length, 0);
     assert.equal(res.upload_summary.strategy_used, "bundle");
-    assert.equal(res.staged_uploads.length, 1);
-    assert.equal(res.staged_uploads[0].filename, "context-bundle.md");
-    assert.ok(fs.existsSync(res.staged_uploads[0].staged_path));
     assert.ok(res.skipped_files.some((s) => s.path === ".env" && s.reason === "skipped_sensitive"));
     assert.ok(res.final_prompt.includes("+export const x = 99;"));
+    assert.ok(res.final_prompt.includes("export const x = 99;"));
+    assert.ok(res.built_in_browser_guide.some((g) => g.includes("ZERO file uploads")));
   });
 
-  it("prepares Nano Banana image prompts without envelope wrappers, locks to chat, and stages reference PNGs", async () => {
+  it("prepares Nano Banana image prompts without envelope wrappers, routes prompt-only vs reference PNG track, and guards task mode", async () => {
     const homeDir = makeTempDir("gemini-prep-img-home-");
     const wsDir = makeTempDir("gemini-prep-img-ws-");
     const stageDir = makeTempDir("gemini-prep-img-stage-");
     const cfg = loadConfig({ GEMINI_MCP_HOME: homeDir });
+
+    const promptOnlyRes = await prepareContextForBrowser(
+      {
+        prompt: "画一只蓝色极简猫猫图标",
+        intent: "image",
+        upload_strategy: "auto",
+        truncate_large_files: false,
+        raw_prompt: false,
+        language: "zh",
+      },
+      cfg
+    );
+    assert.equal(promptOnlyRes.mode_recommended, "chat");
+    assert.equal(promptOnlyRes.model_recommended, "Nano Banana (制作图片)");
+    assert.equal(promptOnlyRes.recommended_track, "built_in_browser");
+    assert.equal(promptOnlyRes.requires_cdp_upload, false);
 
     fs.writeFileSync(path.join(wsDir, "ref.png"), ONE_BY_ONE_PNG);
 
@@ -149,11 +173,15 @@ describe("prepareContextForBrowser (built-in browser staging)", () => {
     assert.equal(res.mode_recommended, "chat");
     assert.equal(res.model_recommended, "Nano Banana (制作图片)");
     assert.equal(res.thinking_level_recommended, undefined);
+    assert.equal(res.inlined_text, false);
+    assert.equal(res.requires_cdp_upload, true);
+    assert.equal(res.recommended_track, "cdp");
     assert.equal(res.final_prompt, "画一只蓝色极简猫猫图标");
     assert.deepEqual(
       res.staged_uploads.map((s) => s.filename),
       ["ref.png"]
     );
+    assert.ok(res.warnings.some((w) => w.includes("recommended_track='cdp'")));
     assert.ok(res.built_in_browser_guide.some((g) => g.includes("制作图片")));
 
     await assert.rejects(
@@ -172,5 +200,35 @@ describe("prepareContextForBrowser (built-in browser staging)", () => {
         ),
       (err: unknown) => err instanceof McpToolError && err.code === "MODE_GUARD_BLOCKED"
     );
+  });
+
+  it("falls back cleanly to recommended_track='cdp' when bundled text exceeds max_inline_context_bytes", async () => {
+    const homeDir = makeTempDir("gemini-prep-cap-home-");
+    const wsDir = makeTempDir("gemini-prep-cap-ws-");
+    const cfg = loadConfig({ GEMINI_MCP_HOME: homeDir });
+
+    const bigText = `export const payload = "${"a".repeat(5000)}";\n`;
+    fs.writeFileSync(path.join(wsDir, "large.ts"), bigText, "utf8");
+
+    const res = await prepareContextForBrowser(
+      {
+        prompt: "Inspect large file",
+        intent: "qa",
+        base_dir: wsDir,
+        files: ["large.ts"],
+        upload_strategy: "auto",
+        truncate_large_files: false,
+        raw_prompt: false,
+        language: "zh",
+        max_inline_context_bytes: 4096,
+      },
+      cfg
+    );
+
+    assert.equal(res.inlined_text, false);
+    assert.equal(res.inlined_text_bytes, undefined);
+    assert.equal(res.requires_cdp_upload, true);
+    assert.equal(res.recommended_track, "cdp");
+    assert.ok(res.warnings.some((w) => w.includes("max_inline_context_bytes")));
   });
 });

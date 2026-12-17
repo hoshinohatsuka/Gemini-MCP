@@ -1,8 +1,8 @@
 # Gemini-MCP (`gemini-web`)
 
-让 **Antigravity** 专注最擅长的本地上下文搜集、文件编辑与测试执行，将最消耗思考配额的**方案规划、架构设计、代码审查与 Nano Banana 网页生图**，通过**方案 A 双轨架构**交给 **Gemini 网页端**（`https://gemini.google.com/app`）：
-- **Antigravity 主轨（内置浏览器原生操作）**：通过 `gemini_prepare_context` 安全采集/过滤/打包并暂存上传文件，委派独立 `browser` 子代理在内置浏览器隔离标签页中模拟点击与 DOM 审查直接交互（不冲突项目自身的浏览器预览页面）。
-- **CDP 备选轨（Chrome `9222` 持久化窗口）**：通过本地 `stdio` MCP Playwright CDP 驱动独立持久化可见 Chrome（支持后台排队与 Nano Banana 全图自动下载），兼容 Claude Code / Codex / Cursor 等所有支持 MCP 的客户端。
+让 **Antigravity** 专注最擅长的本地上下文搜集、文件编辑与测试执行，将最消耗思考配额的**方案规划、架构设计、代码审查与 Nano Banana 网页生图**，通过**方案 A 双轨智能分流架构**交给 **Gemini 网页端**（`https://gemini.google.com/app`）：
+- **Antigravity 主轨（内置浏览器隔离标签页 · 免上传直交）**：实测确认 Antigravity 内置浏览器对受保护认证域 `https://gemini.google.com` 禁止浏览器子代理调用 `setInputFiles` 上传附件，因此 `gemini_prepare_context` 默认启用 **`inline_text=true`**（自动将带目录树、`sha256` 清单与行号的文本上下文内联进 `final_prompt`），让独立 `browser` 子代理在隔离标签页中仅靠 `.fill()` 与模拟点击即可完成文本规划/Review/纯文生图（完全不干扰项目自身的浏览器页面）。
+- **CDP 原生附件轨（Chrome `9222` 持久化窗口）**：当包含图片/参考图/PDF 或文本包超出 `max_inline_context_bytes`（默认 `120000` 字节）时，`gemini_prepare_context` 自动返回 `recommended_track="cdp"`，一键切换至 Playwright CDP 持久化 Chrome 完成**原生附件上传**、后台队列与 Nano Banana 全图自动下载（同时兼容 Claude Code / Codex / Cursor 等客户端）。
 
 > 本项目对你的工程目录保持**只读**，不侵入 Antigravity 本体代码，也不窃取/解密浏览器 Cookie、篡改客户端程序或绕过登录与人机验证。
 
@@ -21,10 +21,11 @@ flowchart LR
     AG["Antigravity (核心文件整理 & 本地改码测试)"] -->|"MCP stdio (7 个工具)"| Server["Gemini-MCP Server"]
     Server --> Guard["模式/模型默认路由 (plan/arch/review 默认 task + Neon + 高; qa/image 锁 chat)"]
     Server --> Bundler["核心文件 & Git 改动自动采集 (敏感过滤 + sha256 去重 + bundle)"]
-    Bundler -->|"gemini_prepare_context"| Stage["browser_sandbox/uploads 单段文件暂存 + built_in_browser_guide"]
-    Stage -->|"主轨：独立 browser 子代理"| BuiltIn["Antigravity 内置浏览器隔离 Tab (模拟点击 + DOM 审查)"]
+    Bundler -->|"gemini_prepare_context"| Route{"inline_text<=120KiB 且无媒体?"}
+    Route -->|"是: recommended_track=built_in_browser"| BuiltIn["Antigravity 内置浏览器隔离 Tab (免上传 .fill + 审查)"]
+    Route -->|"否: recommended_track=cdp"| Queue["CDP 原生上传轨：单 Worker 串行队列"]
     Bundler --> Envelope["结构化封套 (plan / review + diff; image 直出原提示词)"]
-    Guard --> Queue["备选轨：单 Worker 串行队列 + status.json 持久化"]
+    Guard --> Queue
     Envelope --> Queue
     Queue -->|"%USERPROFILE%\.gemini-mcp\runs\<job_id>\"| Store[("prompt.md, manifest.json, response.md, images/, meta.json")]
     Queue --> CDP["Playwright CDP (无剪贴板 / 无焦点抢占)"]
@@ -33,9 +34,9 @@ flowchart LR
 
 ## 核心特性
 
-- **方案 A 双轨并行（Antigravity 内置浏览器隔离标签页 + 持久化 Chrome `9222`）**：在 Antigravity 中优先使用 `gemini_prepare_context` + 独立 `browser` 子代理打开隔离 `https://gemini.google.com/app` 标签页（即使主项目同时在使用内置浏览器也完全互不干扰）；同时完整保留持久化 Chrome `9222`（独立目录 `%LOCALAPPDATA%\Gemini-MCP\chrome-profile`，日常登录一次长期有效、不抢焦点/不碰剪贴板，支持 `GEMINI_CDP_URL="chrome"` 直连日常浏览器）。
+- **方案 A 双轨智能分流（Antigravity 内置浏览器内联免上传 + Chrome `9222` 原生附件上传）**：针对 Antigravity 内置浏览器宿主对 `https://gemini.google.com` 限制 `setInputFiles` 的安全边界，`gemini_prepare_context` 默认启用 **`inline_text=true`**（自动将带目录树与 `sha256` 清单的源码/Diff 内联嵌入 `final_prompt`，最高 `120000` 字节），返回 `recommended_track="built_in_browser"`，由独立 `browser` 子代理在隔离标签页零上传完成交互；若含图片/参考图/PDF 或超大文本，则自动标记 `recommended_track="cdp"` 交由持久化 Chrome `9222`（独立目录 `%LOCALAPPDATA%\Gemini-MCP\chrome-profile`，支持 `GEMINI_CDP_URL="chrome"`）完成原生附件上传。
 - **按意图分流、默认 `Neon` + 思考 `高`，以及 Nano Banana 网页生图**：`plan`、`architecture`、`review`、`light_edit` 默认启用 `mode="task"` + **`Neon`** + 思考 **`high`（`高`）**（新建 Task 会话前自动先在对话菜单确认 `Neon` + `高` 再切回 `任务` 并二次校验；`task_reason` 可选透传）。`qa` 严格锁定 `mode="chat"`；新增 **`intent="image"`（Nano Banana 网页生图）**，同样锁定 `chat`、跳过规划封套、在页面触发 `+` → `制作图片` 并优先通过 `更多选项` → `下载` 保存全尺寸原图（支持 `image_output_dir` 与元素截图兜底）。
-- **核心文件规划 → 改动文件一键 Review 闭环**：除手动传 `files` / `directories` 外，支持 `include_changed_files=true` 与 `include_git_diff=true`（及可选 `git_base`），通过 Git 自动发现工作区内修改/暂存/未追踪的非敏感代码并自动脱敏过滤（跳过 `.env*`/`*.key`、`node_modules`/`dist` 与二进制文件）；图片/PDF 始终原生上传，超 10 个文件或含非原生兼容后缀时自动打包为带目录树与 `sha256` 清单的 Markdown 上下文包，并通过 `stage_uploads_dir` 一键生成内置浏览器可直接上传的单段文件名。
+- **核心文件规划 → 改动文件一键 Review 闭环**：除手动传 `files` / `directories` 外，支持 `include_changed_files=true` 与 `include_git_diff=true`（及可选 `git_base`），通过 Git 自动发现工作区内修改/暂存/未追踪的非敏感代码并自动脱敏过滤（跳过 `.env*`/`*.key`、`node_modules`/`dist` 与二进制文件）；支持超 10 个文件自动打包，也可设 `inline_text=false` + `stage_uploads_dir` 导出单段文件名暂存清单。
 - **异步队列、多宿主安装与 Antigravity Sidecar 看板**：单 Worker FIFO 串行执行，默认等待 `60s`（超时返回 `pending` 与 `<=8 KiB` 进度快照），支持 `continue_job_id` / `continue_last` 续写线程、`node dist/src/doctor.js --check` 零额度体检、`node dist/src/install.js --host agy|claude|codex|all` 一键多宿主打包与 Antigravity Sidecar 实时任务看板。
 
 ---
@@ -114,10 +115,10 @@ node dist/src/install.js --host agy --update-mcp
    > “调用 `gemini_send`（`intent="review"`、`continue_last=true`、`base_dir="H:\\My-Project"`、`include_changed_files=true`、`include_git_diff=true`）把本次改动的文件和 Diff 发回给 Gemini Review。”
 4. **日常轻问答锁定普通对话模式（`qa` → `chat`）**：
    > “简单问题通过 `gemini_send`（`intent="qa"`）发送，会自动锁定在 `chat` 模式、保留 `Neon` + 思考等级 `高`。”
-5. **在 Antigravity 内置浏览器新开隔离标签页协同（主轨推荐）**：
-   > “先调用 `gemini_prepare_context`（传 `stage_uploads_dir="<Artifact Directory>/browser_sandbox/uploads"`）把核心文件/Git 改动打包暂存，再让独立 `browser` 子代理打开隔离标签页操作 `https://gemini.google.com/app`。”
+5. **在 Antigravity 内置浏览器新开隔离标签页协同（默认 `inline_text=true` 免上传）**：
+   > “调用 `gemini_prepare_context` 把核心文件或 Git 改动安全内联到 `final_prompt`，确认 `recommended_track="built_in_browser"` 后让独立 `browser` 子代理在隔离标签页用 `.fill()` 直接提交交互；若返回 `recommended_track="cdp"`（含媒体或超大上下文）则自动改走 `gemini_send`。”
 6. **调用 Nano Banana 网页端生成并保存图片（`intent="image"`）**：
-   > “通过 `gemini_send`（`intent="image"`、`prompt="画一个极简扁平风格的蓝白纸飞机图标"`、`image_output_dir="H:\\My-Project\\assets"`）或在内置浏览器中选 `对话` → `+` → `制作图片` 生成并下载原图。”
+   > “通过 `gemini_send`（`intent="image"`、`prompt="画一个极简扁平风格的蓝白纸飞机图标"`、`image_output_dir="H:\\My-Project\\assets"`）或在内置浏览器中选 `对话` → `+` → `制作图片` 生成并下载原图（带参考图垫图走 Chrome `9222` `gemini_send`）。”
 
 ---
 
@@ -127,8 +128,8 @@ node dist/src/install.js --host agy --update-mcp
 | :--- | :--- | :--- |
 | `gemini_status` | 检查 CDP 连通性、Gemini 登录态、当前/默认模式、模型与思考等级、队列与配置来源 | `recent_limit` |
 | `gemini_open` | 连接或自动拉起持久化可见 Chrome 窗口 | `start_if_needed`, `wait_seconds`, `browser` |
-| `gemini_prepare_context` | **内置浏览器主轨上下文准备**：敏感过滤、Git 改动采集、打包并将附件复制为无冲突单段文件名写入 `stage_uploads_dir`，返回提示词与交互操作指南 | `prompt`, `intent`, `mode`, `files`, `directories`, `include_changed_files`, `include_git_diff`, `git_base`, `base_dir`, `stage_uploads_dir` |
-| `gemini_send` | 发送结构化需求、核心/改动文件、`diff` 或 Nano Banana 生图提示词（CDP 轨） | `prompt`, `intent`, `mode`, `task_reason`, `model`, `thinking_level`, `files`, `directories`, `include_changed_files`, `include_git_diff`, `git_base`, `base_dir`, `image_output_dir`, `continue_last`, `conversation_url`, `wait_seconds` |
+| `gemini_prepare_context` | **内置浏览器主轨上下文准备（默认 `inline_text=true` 免上传）**：敏感过滤、Git 改动采集、默认把打包文本内联进 `final_prompt`；若含媒体/超上限则标记 `recommended_track="cdp"` | `prompt`, `intent`, `mode`, `files`, `directories`, `include_changed_files`, `include_git_diff`, `git_base`, `base_dir`, `inline_text`, `max_inline_context_bytes`, `stage_uploads_dir` |
+| `gemini_send` | **CDP 原生附件/生图轨**：发送结构化需求、原生附件/核心与改动文件、`diff` 或 Nano Banana 生图提示词 | `prompt`, `intent`, `mode`, `task_reason`, `model`, `thinking_level`, `files`, `directories`, `include_changed_files`, `include_git_diff`, `git_base`, `base_dir`, `image_output_dir`, `continue_last`, `conversation_url`, `wait_seconds` |
 | `gemini_result` | 查询或继续等待异步任务结果（省略 `job_id` 查最新任务，支持 `observe_only` 进度快照） | `job_id`, `wait_seconds`, `observe_only` |
 | `gemini_cancel` | 取消排队任务，或点击页面停止按钮并保留已生成的局部文本 | `job_id` |
 | `gemini_inspect_ui` | 只读导出当前页面的按钮标签、激活芯片、选择器命中数与截图 | 无 |
@@ -140,7 +141,8 @@ node dist/src/install.js --host agy --update-mcp
 - `model` / `thinking_level`：非 `image` 意图默认自动选用 **`"Neon"`** 与 **`"high"`（`"高"`）**；`image` 意图默认不强制覆盖，保持页面 Nano Banana（`制作图片`）工作态；传 `model="default"` / `thinking_level="default"` 可跳过切换，亦支持 `"low"`(`"低"`)、`"medium"`(`"中"`)。
 - `files` / `directories` / `base_dir`：批量传核心文件/目录与工作区根目录，MCP 自动读盘处理。
 - `include_changed_files` / `include_git_diff` / `git_base`：自动通过 Git 发现工作区修改/暂存/未追踪的非敏感代码并提取脱敏 `git diff`，一键上传给 Gemini Review。
-- `stage_uploads_dir`（仅 `gemini_prepare_context`）：将待上传文件复制为无路径冲突的单段文件名到该目录（例如 Antigravity `<Artifact Directory>/browser_sandbox/uploads`），供 `browser` 子代理直接上传。
+- `inline_text` / `max_inline_context_bytes`（仅 `gemini_prepare_context`）：默认 `inline_text=true`、`max_inline_context_bytes=120000`（约 120 KiB），把打包后的文本代码直接嵌入 `final_prompt` 规避内置浏览器对 `gemini.google.com` 的 `setInputFiles` 宿主限制；超出上限或含媒体文件时自动设 `recommended_track="cdp"`、`requires_cdp_upload=true`。
+- `stage_uploads_dir`（仅 `gemini_prepare_context`）：仅当关闭内联（`inline_text=false`）或存在无法内联的媒体文件时将其复制为单段文件名；请注意 Antigravity 内置浏览器对受保护认证域禁止 `setInputFiles`，此时建议走 CDP `gemini_send`。
 - `image_output_dir`（仅 `gemini_send` 且 `intent="image"` 时）：可选生成图保存目录（不传时保存在 `.gemini-mcp/runs/<job_id>/images/`），结果通过 `saved_images` 返回。
 - `upload_strategy`：`"auto" | "attach" | "bundle"`（默认 `"auto"`）。
 - `conversation_url` / `continue_job_id` / `continue_last` / `reuse_current`（仅 `gemini_send`）：默认每次新开会话；传入 `continue_last=true` 或 `conversation_url` 即可在同一线程继续规划或 Review。

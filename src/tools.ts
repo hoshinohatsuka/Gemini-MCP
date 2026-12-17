@@ -302,11 +302,28 @@ const SEND_TOOL_INPUT_SCHEMA = {
 
 const PREPARE_TOOL_INPUT_SCHEMA = {
   ...SHARED_CONTEXT_INPUT_SCHEMA,
+  inline_text: z
+    .boolean()
+    .optional()
+    .default(true)
+    .describe(
+      "Default true: embed bundled text files directly inside final_prompt so Antigravity's built-in browser can .fill() without hitting protected-origin setInputFiles restrictions. Set false to stage raw/bundle files instead."
+    ),
+  max_inline_context_bytes: z
+    .number()
+    .int()
+    .min(4096)
+    .max(524288)
+    .optional()
+    .default(120000)
+    .describe(
+      "Max UTF-8 bytes of bundled text context to inline into final_prompt before falling back to recommended_track='cdp'."
+    ),
   stage_uploads_dir: z
     .string()
     .optional()
     .describe(
-      "Optional directory to copy upload-ready single-segment attachments into (e.g., Antigravity <Artifact Directory>/browser_sandbox/uploads) so the built-in browser subagent can upload them directly."
+      "Optional directory to copy remaining un-inlined attachments into (e.g., when inline_text=false or media files exist). Note: Antigravity's built-in browser blocks setInputFiles on https://gemini.google.com, so requires_cdp_upload=true recommends Chrome 9222 CDP gemini_send."
     ),
 };
 
@@ -414,7 +431,7 @@ function registerPrepareContextTool(server: McpServer, deps: ToolDeps): void {
     "gemini_prepare_context",
     {
       description:
-        "Prepare filtered, deduplicated workspace files, Git changed files/diffs, and structured prompt envelopes locally without requiring Chrome CDP, optionally staging single-segment upload files into stage_uploads_dir (e.g., Antigravity <Artifact Directory>/browser_sandbox/uploads) for native Antigravity built-in browser workflows (planning, code review, and Nano Banana web image generation).",
+        "Prepare filtered, deduplicated workspace files, Git changed files/diffs, and structured prompt envelopes locally without requiring Chrome CDP. Defaults to inline_text=true so text codebases embed cleanly inside final_prompt for zero-upload `.fill()` submission in Antigravity's built-in browser; automatically sets recommended_track='cdp' (use gemini_send) when media/PDF files or >max_inline_context_bytes bundles require native attachment uploads.",
       inputSchema: PREPARE_TOOL_INPUT_SCHEMA,
     },
     async (args) => {
